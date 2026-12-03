@@ -1,0 +1,15 @@
+# Advisories Trivy may skip, each with the reason. Read by the CI image scan (ci.yml) and the weekly
+# rescan of the published images (image-scan.yml). Each entry expires, so it fails again unless renewed.
+
+# alpine:3.24.4 (2026-12-03): fixes are in Alpine's repositories but in no alpine image yet, and the
+# final image stage has no RUN step to upgrade them (deploy/Dockerfile). Remove these when Dependabot
+# brings a base image with busybox 1.37.0-r32 and openssl 3.5.10-r0.
+
+# busybox httpd information disclosure: the image never runs busybox httpd, only node.
+CVE-2026-140044 exp:2026-12-31
+
+# OpenSSL QUIC denial of service in libssl3/libcrypto3: node is linked against musl, libstdc++ and
+# libgcc only and uses its own bundled OpenSSL, so nothing in the image loads these libraries; the
+# bridge does not use QUIC either.
+CVE-2026-107494 exp:2026-12-31
+CVE-2026-124709 exp:2026-12-31
