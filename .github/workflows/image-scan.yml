@@ -43,7 +43,7 @@ jobs:
           docker run --rm -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP:/out" "$trivy" \
             image --scanners vuln --ignore-unfixed --format sarif --output "/out/trivy-$TAG.sarif" \
             "ghcr.io/juusolatva/beszel-river:$TAG"
-      - uses: github/codeql-action/upload-sarif@1fc58d04a4d4374f921bdac573c3811c240f9c26 # v4.39.2
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/trivy-${{ matrix.tag }}.sarif
           category: image-${{ matrix.tag }}
