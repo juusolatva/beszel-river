@@ -485,4 +485,4 @@ The bridge restarts by itself (`restart: unless-stopped` in compose, `Restart=on
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE)
