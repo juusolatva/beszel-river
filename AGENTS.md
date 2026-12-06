@@ -81,6 +81,37 @@ These protect the point of the project. Do not break them without a change to `d
 - A WebGL2 transform-feedback GPU prototype is conditional on CPU work remaining the bottleneck after those changes. Follow the prototype gate and tasks in `docs/PLAN.md`; keep the CPU implementation as the reference. Start with CPU stream easing and a CPU-generated flow texture, and explicitly solve spawning, particle accounting and safe stream-slot reuse without per-frame synchronous GPU readback.
 - GPU simulation needs browser tests that execute shaders and compare small deterministic readbacks within tolerances; fake-WebGL tests only verify orchestration. Software WebGL is suitable for correctness, not laptop or phone performance claims. A prototype is not authorization to replace the production simulation.
 
+## Code Health follow-ups
+
+CodeScene guides maintainability work. Check a file with `cs review <file>`, and a branch with `cs delta main`; set `CS_DISABLE_VERSION_CHECK=1` for both. The CodeScene MCP's `code_health_review` gives the same review. Already done:
+
+- **Bridge (PR #164):** `pipeline/mix.ts`, `pipeline/hosts.ts` and `config.ts`.
+- **Frontend (PR #165):** `source/stream.ts`, `render/renderer.ts`, `sim/gpu-lifecycle.ts` and `sim/streams.ts`.
+
+What remains, scores as of 2026-12-06:
+
+- **Next: the GPU test analysis code.** These files compute the GPU gates and results recorded in `docs/PLAN.md` and `docs/experiments`:
+  - `frontend/test/fixtures/gpu-replay.ts` (5.92): `validateGpuTrace`, `occupancyParity`, `BudgetSchedule.record`, and `ReplayTrace.append` with 10 arguments.
+  - `fixtures/occupancy-gate.ts` (7.66): `validateRuns`, `runGate`.
+  - `fixtures/run-sequence.ts` (7.78): `buildRunPlan`, `ledgerMarkdown`.
+
+  Besides their unit tests, check a refactoring by recomputing the gates from the recorded runs in `docs/experiments`. The results must not change.
+- **Browser harnesses (6.3–8.75):**
+  - Benchmark timing loops: `gpu-benchmark.browser.ts`, `cpu-benchmark.browser.ts` and `gpu-sequence.browser.ts`. Leave them until after the production GPU switch: new runs must stay comparable with the recorded ones.
+  - Large check functions: `gpu-lifecycle`, `gpu-occupancy`, `gpu-allocation`, `gpu-particles`, `gpu-replay-lifecycle` and `renderer`, all `.browser.ts`. Change these only with a headless Chromium run of the changed file (see Testing).
+- **Production code between 9.0 and 9.5:**
+  - `ParticleSystem.step` in `sim/particles.ts` (9.01): leave it. It is the hot path, inlined on purpose and accepted on the X280 CPU benchmark; any change needs the paired CPU benchmark.
+  - Smaller items: `GpuParticles.step` and `uploadInputs` (`sim/gpu-particles.ts`), `RealtimeSource.sync` (`bridge/src/beszel/realtime-source.ts`), `sampleFromStats` (`pipeline/features.ts`), `ParticleBudget.update`, `GpuFreeScan`, `createSimplex3`, `GpuParticleDrawer.vertexArrayFor` and `StreamServer.handle`.
+- **Accepted; do not chase:**
+  - The argument counts of `Renderer.render`, `Renderer.renderGpu` and `GpuParticleDrawer.draw`. A parameter object on the per-frame path would have to be a reused mutable one.
+  - Primitive Obsession, which CodeScene measures across a whole file, in `renderer.ts`, `streams.ts`, `gpu-lifecycle.ts` and `mix.ts`.
+
+These refactorings must not change behaviour:
+
+- Run the new and existing tests for a changed module against `main`'s sources too.
+- In simulation and GPU accounting code, keep the order of floating-point operations, so results stay identical to the recorded runs.
+- Allocate nothing per frame.
+
 ## Suggested ambient sound
 
 - Consider optional ambient sound as a future addition to the river demo. If sound is added, include a visible, accessible volume slider with a mute option. Keep sound off until the visitor explicitly enables it.
