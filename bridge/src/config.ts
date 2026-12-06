@@ -63,6 +63,16 @@ export function loadConfig(env: NodeJS.ProcessEnv, now = new Date()): Config {
   return config;
 }
 
+/** Settings worth a warning at startup that do not stop it. */
+export function configWarnings(config: Config): string[] {
+  const warnings: string[] = [];
+  if (config.staticDir !== undefined && config.healthPort === undefined) {
+    // The container sets HEALTH_PORT; a proxy that forwards every path to the page would expose /healthz.
+    warnings.push("STATIC_DIR is set without HEALTH_PORT, so /healthz is served next to the page; set HEALTH_PORT to keep it on loopback");
+  }
+  return warnings;
+}
+
 function optionalPort(env: NodeJS.ProcessEnv, name: string, errors: string[]): number | undefined {
   const raw = env[name]?.trim();
   if (!raw) return undefined;

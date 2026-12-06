@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { BeszelClient } from "./beszel/client.js";
 import { RealtimeSource } from "./beszel/realtime-source.js";
 import { SystemsSource } from "./beszel/systems-source.js";
-import { loadConfig, type Config } from "./config.js";
+import { configWarnings, loadConfig, type Config } from "./config.js";
 import { HealthServer } from "./health.js";
 import { log } from "./log.js";
 import { HostTable } from "./pipeline/hosts.js";
@@ -25,6 +25,7 @@ try {
   process.exit(1);
 }
 for (const secret of ["BESZEL_PASSWORD", "BESZEL_TOKEN", "STREAM_SALT"]) delete process.env[secret];
+for (const warning of configWarnings(config)) log("warn", warning);
 
 const hosts = new HostTable(config.salt, loadMixConfig(config.mixFile));
 // Like the recipe, a bad build stops startup before the bridge listens or authenticates.

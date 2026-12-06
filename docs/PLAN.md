@@ -181,7 +181,7 @@ Environment variables (templates: `bridge/.env.example`; for the container `depl
 | `STREAM_SALT` | (required) | Secret for stream IDs, band order and band widths, at least 16 characters. |
 | `MIX_FILE` | `mix.json` | Required mixing weights, relative to the bridge's working directory. |
 | `STATIC_DIR` | (none) | Frontend build to serve next to `/stream` (the container image sets `/app/frontend`). Unset when nginx serves the page. See "HTTP API". |
-| `HEALTH_PORT` | (none) | Serve `/healthz` only on `127.0.0.1:HEALTH_PORT` and answer 404 for it on the main listener. Must differ from `BIND_PORT`. Unset keeps `/healthz` on the main listener. |
+| `HEALTH_PORT` | (none) | Serve `/healthz` only on `127.0.0.1:HEALTH_PORT` and answer 404 for it on the main listener. Must differ from `BIND_PORT`. Unset keeps `/healthz` on the main listener; with `STATIC_DIR` set, the bridge then warns at startup, since a proxy forwarding every path would expose it. |
 
 Mixing weights are read from the configured `MIX_FILE` (`bridge/mix.json` by default). A missing, unreadable or invalid file stops startup before the bridge listens or authenticates to the hub, in every environment and deployment. Startup never substitutes the public example: losing a private recipe must not enable its known filament mapping. For local development or isolated CI smoke tests only, an operator may explicitly select `MIX_FILE=mix.example.json`. `mix.json` is git-ignored at any depth, so the recipe stays out of the public repository. Format: each channel is `clamp01(bias + Σ weight × (feature − center))`, smoothed with time constant `tau` seconds; features are `cpu`, `mem`, `net`, `netChange`, `disk`, `diskChange`, `load`, `burst`, `txShare`, `temp`.
 

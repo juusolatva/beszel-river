@@ -258,7 +258,7 @@ It throws on the first failure. `outage` checks that a single stream dries up wh
 4. Optionally set `SOURCE=realtime` for 1 s updates instead of 60 s ones. The bridge then asks the hub for each up host's live metrics while at least one page is open, and for 30 s after the last one closes; meanwhile the hub fetches from those agents every second, as it does while someone watches a system's 1-minute chart in Beszel.
 5. `npm run dev:bridge`, then watch the frames with `curl -N http://127.0.0.1:8787/stream` (`-N` turns off curl's output buffering so events print as they arrive).
 
-`STATIC_DIR` and `HEALTH_PORT` are for the container image (Deployment, "Container"): the bridge then serves the page itself and moves `/healthz` to its own loopback listener. Leave both unset when nginx serves the page. To try it locally: `npm run build`, then set `STATIC_DIR=../frontend/dist` in `bridge/.env` and open `http://127.0.0.1:8787/`.
+`STATIC_DIR` and `HEALTH_PORT` are for the container image (Deployment, "Container"): the bridge then serves the page itself and moves `/healthz` to its own loopback listener. Leave both unset when nginx serves the page. With `STATIC_DIR` but no `HEALTH_PORT`, `/healthz` stays next to the page and the bridge warns at startup. To try it locally: `npm run build`, then set `STATIC_DIR=../frontend/dist` in `bridge/.env` and open `http://127.0.0.1:8787/`.
 
 Configuration and the mix format are described in [docs/PLAN.md](docs/PLAN.md) under "Bridge".
 

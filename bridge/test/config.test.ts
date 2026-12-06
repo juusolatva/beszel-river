@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadConfig, tokenExpiry } from "../src/config.js";
+import { configWarnings, loadConfig, tokenExpiry } from "../src/config.js";
 
 const valid = { BESZEL_EMAIL: "bridge@example.com", BESZEL_PASSWORD: "secret", STREAM_SALT: "a-long-enough-salt" };
 const now = new Date("2026-10-22T00:00:00Z");
@@ -73,6 +73,14 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ STREAM_SALT: valid.STREAM_SALT, BESZEL_TOKEN: "not-a-token" }, now)).toThrow(/not a PocketBase auth token/);
     const expired = jwt({ exp: Date.parse("2026-10-21T00:00:00Z") / 1000 });
     expect(() => loadConfig({ STREAM_SALT: valid.STREAM_SALT, BESZEL_TOKEN: expired }, now)).toThrow(/expired on 2026-10-21T00:00:00.000Z/);
+  });
+});
+
+describe("configWarnings", () => {
+  it("warns when STATIC_DIR puts /healthz next to the page", () => {
+    expect(configWarnings(loadConfig({ ...valid, STATIC_DIR: "/app/frontend" }))).toEqual([expect.stringContaining("set HEALTH_PORT")]);
+    expect(configWarnings(loadConfig({ ...valid, STATIC_DIR: "/app/frontend", HEALTH_PORT: "8788" }))).toEqual([]);
+    expect(configWarnings(loadConfig(valid))).toEqual([]);
   });
 });
 
