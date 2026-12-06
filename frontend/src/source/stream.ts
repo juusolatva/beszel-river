@@ -75,22 +75,29 @@ export class StreamSource implements FrameSource {
     // While CONNECTING the browser retries by itself (`retry: 5000`). An HTTP error such as nginx's 502
     // while the bridge restarts closes the source for good, so reconnect with backoff.
     const closed = this.events?.readyState === EventSource.CLOSED;
-    if (closed && !this.received && this.options.onUnavailable) {
-      // Handing over for good: stop listening, so showing the tab again does not reconnect alongside.
-      const onUnavailable = this.options.onUnavailable;
-      this.stop();
-      onUnavailable();
-      return;
-    }
+    if (closed && this.handOver()) return;
     this.options.onStatus?.(false);
-    if (!closed) return;
+    if (closed) this.retryLater();
+  };
+
+  /** Hands over to `onUnavailable` when the connection failed before any frame; true when it did. */
+  private handOver(): boolean {
+    const onUnavailable = this.options.onUnavailable;
+    if (this.received || !onUnavailable) return false;
+    // Handing over for good: stop listening, so showing the tab again does not reconnect alongside.
+    this.stop();
+    onUnavailable();
+    return true;
+  }
+
+  private retryLater(): void {
     this.close();
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       if (!document.hidden) this.open();
     }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, RETRY_MAX);
-  };
+  }
 
   /** Back online: reconnect now instead of waiting out the backoff, which can be up to a minute. */
   private readonly onOnline = (): void => {
@@ -119,9 +126,9 @@ export function parseFrame(data: string): Frame | null {
   } catch {
     return null;
   }
-  if (!isObject(raw) || raw.v !== 1 || typeof raw.t !== "number" || !Array.isArray(raw.streams)) return null;
+  if (!isFrameShape(raw)) return null;
   const streams: Stream[] = [];
-  for (const s of raw.streams as unknown[]) {
+  for (const s of raw.streams) {
     if (streams.length === MAX_STREAMS) break;
     const stream = parseStream(s);
     if (stream) streams.push(stream);
@@ -135,13 +142,26 @@ function parseStream(s: unknown): Stream | null {
   const stream: Stream = { id: s.id, alive: s.alive === true, width: 0.5, flow: 0, density: 0, turbulence: 0, pulse: 0, heat: 0.5 };
   for (const channel of CHANNELS) {
     const value = s[channel];
-    if (typeof value === "number" && Number.isFinite(value)) stream[channel] = clamp(value, 0, 1);
+    if (isFiniteNumber(value)) stream[channel] = clamp(value, 0, 1);
   }
-  const filaments = s.filaments;
-  if (Array.isArray(filaments) && filaments.length === FILAMENTS && filaments.every((f) => typeof f === "number" && Number.isFinite(f))) {
-    stream.filaments = filaments.map((f: number) => clamp(f, 0, 1));
-  }
+  const filaments = parseFilaments(s.filaments);
+  if (filaments) stream.filaments = filaments;
   return stream;
+}
+
+/** `FILAMENTS` finite numbers, clamped; undefined for anything else. */
+function parseFilaments(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length !== FILAMENTS) return undefined;
+  return value.every(isFiniteNumber) ? value.map((f) => clamp(f, 0, 1)) : undefined;
+}
+
+/** A version 1 frame's envelope; its streams are checked one by one. */
+function isFrameShape(value: unknown): value is { v: 1; t: number; streams: unknown[] } {
+  return isObject(value) && value.v === 1 && typeof value.t === "number" && Array.isArray(value.streams);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
