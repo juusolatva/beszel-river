@@ -58,27 +58,33 @@ export class HostTable {
    */
   upsertSystem(record: SystemRecord): boolean {
     const host = this.hosts.get(record.id);
-    const threads = record.info?.t || host?.threads || null;
-    if (!host) {
-      this.hosts.set(record.id, {
-        systemId: record.id,
-        status: record.status,
-        threads,
-        info: record.info,
-        baseline: new Baseline(),
-        mixer: new Mixer(this.mix, this.random),
-        sample: null,
-        sampledAt: null,
-        realtimeAt: null,
-        fromRealtime: false,
-      });
-      if (record.status === "paused") return false;
-      this.layout = null;
-      return true;
-    }
-    const visible = host.status !== "paused" || record.status !== "paused";
-    const changed = visible && (host.status !== record.status || host.threads !== threads);
-    if ((host.status === "paused") !== (record.status === "paused")) this.layout = null;
+    return host ? this.updateHost(host, record) : this.addHost(record);
+  }
+
+  private addHost(record: SystemRecord): boolean {
+    this.hosts.set(record.id, {
+      systemId: record.id,
+      status: record.status,
+      threads: record.info?.t || null,
+      info: record.info,
+      baseline: new Baseline(),
+      mixer: new Mixer(this.mix, this.random),
+      sample: null,
+      sampledAt: null,
+      realtimeAt: null,
+      fromRealtime: false,
+    });
+    if (record.status === "paused") return false;
+    this.layout = null;
+    return true;
+  }
+
+  private updateHost(host: Host, record: SystemRecord): boolean {
+    const threads = record.info?.t || host.threads;
+    const wasPaused = host.status === "paused";
+    const paused = record.status === "paused";
+    const changed = !(wasPaused && paused) && (host.status !== record.status || host.threads !== threads);
+    if (wasPaused !== paused) this.layout = null;
     // A stream that is drying up should not flash with pulses scattered from its last record.
     if (record.status !== "up") host.mixer.dropPulses();
     host.status = record.status;
@@ -140,7 +146,7 @@ export class HostTable {
     const host = this.hosts.get(record.system);
     if (!host) return false;
     const at = Date.parse(record.created.replace(" ", "T"));
-    if (!Number.isFinite(at) || (host.sampledAt !== null && at <= host.sampledAt)) return false;
+    if (!isNewer(at, host.sampledAt)) return false;
     const sample = sampleFromStats(record.stats);
     const dt = host.sampledAt === null ? FIRST_SAMPLE_DT : (at - host.sampledAt) / 1000;
     host.sampledAt = at;
@@ -240,6 +246,11 @@ export class HostTable {
     host.sample = sample;
     host.fromRealtime = timing.kind === "realtime";
   }
+}
+
+/** A record created at `at` (ms, NaN when unparseable) is newer than the last one, at `last`. */
+function isNewer(at: number, last: number | null): boolean {
+  return Number.isFinite(at) && (last === null || at > last);
 }
 
 function round3(value: number): number {
