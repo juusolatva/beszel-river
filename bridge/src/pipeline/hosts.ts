@@ -2,7 +2,7 @@ import type { Frame, Stream } from "@beszel-river/shared";
 import type { SystemInfo, SystemRecord, SystemStats, SystemStatsRecord, SystemStatus } from "../beszel/types.js";
 import { bandOrder, bandWidths, filamentOrder, streamId } from "./anonymize.js";
 import { Baseline, computeFeatures, coreProfile, FILAMENTS, sampleFromInfo, sampleFromStats, type Sample } from "./features.js";
-import { MIXED, Mixer, type MixConfig, type SampleKind } from "./mix.js";
+import { MIXED, Mixer, type MixConfig, type SampleKind, type SampleTiming } from "./mix.js";
 
 interface Host {
   systemId: string;
@@ -147,7 +147,7 @@ export class HostTable {
     host.baseline.add(sample);
     if (this.realtimeLive(host, now)) return false;
     // After realtime samples, a change from 1 s values to a minute's average is not a real change.
-    this.mixSample(host, sample, dt, host.fromRealtime ? null : host.sample, kind, now);
+    this.mixSample(host, sample, host.fromRealtime ? null : host.sample, { kind, dt, now });
     return host.status !== "paused";
   }
 
@@ -161,7 +161,7 @@ export class HostTable {
     const live = this.realtimeLive(host, now);
     const dt = live ? (now - (host.realtimeAt as number)) / 1000 : FIRST_REALTIME_DT;
     host.realtimeAt = now;
-    this.mixSample(host, sampleFromStats(stats), dt, live && host.fromRealtime ? host.sample : null, "realtime", now);
+    this.mixSample(host, sampleFromStats(stats), live && host.fromRealtime ? host.sample : null, { kind: "realtime", dt, now });
     return true;
   }
 
@@ -191,7 +191,7 @@ export class HostTable {
       if (!host.sample && host.info) {
         const sample = sampleFromInfo(host.info);
         host.baseline.add(sample);
-        this.mixSample(host, sample, FIRST_SAMPLE_DT, null, "seed", timeMs);
+        this.mixSample(host, sample, null, { kind: "seed", dt: FIRST_SAMPLE_DT, now: timeMs });
       }
 
       systemIds.push(host.systemId);
@@ -234,11 +234,11 @@ export class HostTable {
     return host.realtimeAt !== null && now - host.realtimeAt < REALTIME_STALE_MS;
   }
 
-  /** `previous` is the sample that change-based features compare against, or null for none; `now` is in ms. */
-  private mixSample(host: Host, sample: Sample, dt: number, previous: Sample | null, kind: SampleKind, now: number): void {
-    host.mixer.apply(computeFeatures(sample, host.baseline, host.threads ?? 1, previous), coreProfile(sample.cores), dt, kind, now);
+  /** `previous` is the sample that change-based features compare against, or null for none. */
+  private mixSample(host: Host, sample: Sample, previous: Sample | null, timing: SampleTiming): void {
+    host.mixer.apply(computeFeatures(sample, host.baseline, host.threads ?? 1, previous), coreProfile(sample.cores), timing);
     host.sample = sample;
-    host.fromRealtime = kind === "realtime";
+    host.fromRealtime = timing.kind === "realtime";
   }
 }
 

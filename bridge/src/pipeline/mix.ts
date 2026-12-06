@@ -75,6 +75,15 @@ export interface MixConfig {
  */
 export type SampleKind = "realtime" | "minute" | "seed";
 
+/** When and how a sample enters the mix. */
+export interface SampleTiming {
+  kind: SampleKind;
+  /** Time since the previous sample, seconds. */
+  dt: number;
+  /** Current time, ms. */
+  now: number;
+}
+
 /** Interval of `Mixer.tick`, seconds. */
 export const TICK_S = 2;
 /**
@@ -206,11 +215,11 @@ export class Mixer {
   ) {}
 
   /**
-   * Mixes in new features and a per-core profile (`coreProfile`; null drops the filaments). `dt` is the
-   * time since the previous sample, seconds; `now` the current time, ms. Pulses still pending from the
-   * previous sample are dropped, except its first one, which rises at once if it has not yet.
+   * Mixes in new features and a per-core profile (`coreProfile`; null drops the filaments). Pulses still
+   * pending from the previous sample are dropped, except its first one, which rises at once if it has not yet.
    */
-  apply(features: Features, profile: readonly number[] | null, dt: number, kind: SampleKind, now: number): void {
+  apply(features: Features, profile: readonly number[] | null, timing: SampleTiming): void {
+    const { kind, dt, now } = timing;
     // The new sample continues from wherever the river is now.
     this.glideTo(now);
     this.glide = null;
@@ -218,27 +227,13 @@ export class Mixer {
     const fromFilaments = this.filaments;
 
     for (const channel of MIXED) {
-      const recipe = this.config.channels[channel];
-      let raw = recipe.bias;
-      for (const [feature, weight] of recipe.inputs) {
-        raw += weight * (features[feature] - recipe.center);
-      }
-      raw = clamp01(raw);
-
-      const current = this.values[channel];
+      const raw = mixChannel(this.config.channels[channel], features);
       if (channel === "pulse") this.pulse(raw, kind, now);
-      else if (!this.primed || recipe.tau === 0) this.values[channel] = raw;
-      else this.values[channel] = current + (raw - current) * (1 - Math.exp(-Math.max(dt, 0) / recipe.tau));
+      else this.values[channel] = this.smooth(this.values[channel], raw, this.config.channels[channel].tau, dt);
     }
     this.applyFilaments(profile, dt);
 
-    if (kind === "minute" && this.primed && this.config.glide > 0) {
-      const to = { ...this.values };
-      // `to` is a copy, since gliding writes to `this.filaments` in place.
-      const filaments = fromFilaments && this.filaments?.length === fromFilaments.length ? { from: fromFilaments, to: [...this.filaments] } : null;
-      this.glide = { start: now, end: now + this.config.glide * 1000, from, to, filaments };
-      this.glideTo(now);
-    }
+    if (this.glides(kind)) this.startGlide(now, from, fromFilaments);
     this.primed = true;
   }
 
@@ -269,6 +264,26 @@ export class Mixer {
     this.laterPulses.length = 0;
   }
 
+  /** Moves `current` towards `raw` with time constant `tau` over `dt` seconds; the first sample sets it. */
+  private smooth(current: number, raw: number, tau: number, dt: number): number {
+    if (!this.primed || tau === 0) return raw;
+    return current + (raw - current) * (1 - Math.exp(-Math.max(dt, 0) / tau));
+  }
+
+  /** Whether a sample of this kind glides to its values instead of taking them at once. */
+  private glides(kind: SampleKind): boolean {
+    return kind === "minute" && this.primed && this.config.glide > 0;
+  }
+
+  /** Glides from `from` and `fromFilaments`, where the river was, to the values just mixed. */
+  private startGlide(now: number, from: Record<Mixed, number>, fromFilaments: number[] | null): void {
+    const to = { ...this.values };
+    // `to` is a copy, since gliding writes to `this.filaments` in place.
+    const filaments = fromFilaments && this.filaments?.length === fromFilaments.length ? { from: fromFilaments, to: [...this.filaments] } : null;
+    this.glide = { start: now, end: now + this.config.glide * 1000, from, to, filaments };
+    this.glideTo(now);
+  }
+
   private applyFilaments(profile: readonly number[] | null, dt: number): void {
     if (!profile || !this.config.filaments) {
       this.filaments = null;
@@ -296,14 +311,7 @@ export class Mixer {
       moved = Math.max(moved, Math.abs(value - this.values[channel]));
       this.values[channel] = value;
     }
-    const filaments = glide.filaments;
-    if (filaments && this.filaments) {
-      for (let i = 0; i < this.filaments.length; i++) {
-        const value = filaments.from[i] + (filaments.to[i] - filaments.from[i]) * f;
-        moved = Math.max(moved, Math.abs(value - this.filaments[i]));
-        this.filaments[i] = value;
-      }
-    }
+    if (glide.filaments && this.filaments) moved = Math.max(moved, glideValues(this.filaments, glide.filaments, f));
     if (f === 1) this.glide = null;
     return moved;
   }
@@ -334,6 +342,24 @@ export class Mixer {
       this.laterPulses.push({ at: first + offset + (i + 1) * gap, value });
     });
   }
+}
+
+/** A channel's raw value for `features` under `recipe`, before smoothing. */
+function mixChannel(recipe: Recipe, features: Features): number {
+  let raw = recipe.bias;
+  for (const [feature, weight] of recipe.inputs) raw += weight * (features[feature] - recipe.center);
+  return clamp01(raw);
+}
+
+/** Moves `values` in place to fraction `f` of the way from `from` to `to`; returns the largest move. */
+function glideValues(values: number[], { from, to }: { from: readonly number[]; to: readonly number[] }, f: number): number {
+  let moved = 0;
+  for (let i = 0; i < values.length; i++) {
+    const value = from[i] + (to[i] - from[i]) * f;
+    moved = Math.max(moved, Math.abs(value - values[i]));
+    values[i] = value;
+  }
+  return moved;
 }
 
 /** Poisson-distributed count with the given mean, capped at `max` (Knuth's method; the means here are small). */

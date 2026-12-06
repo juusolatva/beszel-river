@@ -90,25 +90,25 @@ describe("parseMixConfig", () => {
 describe("Mixer", () => {
   it("takes the first sample as is, then smooths with tau", () => {
     const m = new Mixer(config);
-    m.apply({ ...zero, cpu: 1 }, null, 60, "realtime", 0);
+    m.apply({ ...zero, cpu: 1 }, null, { dt: 60, kind: "realtime", now: 0 });
     expect(m.values.flow).toBe(1);
-    m.apply({ ...zero, cpu: 0 }, null, 60, "realtime", 0);
+    m.apply({ ...zero, cpu: 0 }, null, { dt: 60, kind: "realtime", now: 0 });
     expect(m.values.flow).toBeCloseTo(Math.exp(-1), 6);
   });
 
   it("clamps to 0..1 and centers inputs", () => {
     const m = new Mixer(config);
-    m.apply({ ...zero, mem: 0.9 }, null, 60, "realtime", 0);
+    m.apply({ ...zero, mem: 0.9 }, null, { dt: 60, kind: "realtime", now: 0 });
     expect(m.values.density).toBe(1);
     expect(m.values.heat).toBe(0.5);
-    m.apply({ ...zero, txShare: 0.8 }, null, 60, "realtime", 0);
+    m.apply({ ...zero, txShare: 0.8 }, null, { dt: 60, kind: "realtime", now: 0 });
     expect(m.values.heat).toBeCloseTo(0.8, 6);
   });
 
   it("raises a realtime pulse immediately and lets it decay", () => {
     const m = new Mixer(config);
-    m.apply({ ...zero, burst: 0.8 }, null, 60, "realtime", 0);
-    m.apply({ ...zero, burst: 0.2 }, null, 60, "realtime", 0);
+    m.apply({ ...zero, burst: 0.8 }, null, { dt: 60, kind: "realtime", now: 0 });
+    m.apply({ ...zero, burst: 0.2 }, null, { dt: 60, kind: "realtime", now: 0 });
     expect(m.values.pulse).toBe(0.8);
     expect(m.tick(10, 0)).toBe(true);
     expect(m.values.pulse).toBeCloseTo(0.8 * Math.exp(-1), 6);
@@ -119,7 +119,7 @@ describe("Mixer", () => {
 
   it("leaves the pulse of a seed sample out", () => {
     const m = new Mixer(config, () => 0.5);
-    m.apply({ ...zero, burst: 1, cpu: 1 }, null, 60, "seed", 0);
+    m.apply({ ...zero, burst: 1, cpu: 1 }, null, { dt: 60, kind: "seed", now: 0 });
     expect(m.values.flow).toBe(1);
     expect(m.values.pulse).toBe(0);
     expect(m.tick(0, 100_000)).toBe(false);
@@ -132,19 +132,19 @@ describe("Mixer filaments", () => {
   it("applies the recipe to the first profile, then smooths with tau", () => {
     const m = new Mixer(recipe({ bias: 0.1, center: 0.5, weight: 2, tau: 5 }), () => 0.5);
     expect(m.filaments).toBeNull();
-    m.apply(zero, [0, 0.5, 0.6, 0.9, 1, 1], 1, "realtime", 0);
+    m.apply(zero, [0, 0.5, 0.6, 0.9, 1, 1], { dt: 1, kind: "realtime", now: 0 });
     expect(m.filaments?.map((f) => +f.toFixed(6))).toEqual([0, 0.1, 0.3, 0.9, 1, 1]);
-    m.apply(zero, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], 5, "realtime", 0);
+    m.apply(zero, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], { dt: 5, kind: "realtime", now: 0 });
     expect(m.filaments?.[0]).toBeCloseTo(0.1 * (1 - Math.exp(-1)), 6);
     expect(m.filaments?.[5]).toBeCloseTo(0.1 + 0.9 * Math.exp(-1), 6);
   });
 
   it("takes each profile as is with tau 0, and drops the filaments without one", () => {
     const m = new Mixer(recipe({ ...filamentRecipe, tau: 0 }), () => 0.5);
-    m.apply(zero, [0.2, 0.2, 0.2, 0.2, 0.2, 0.2], 1, "realtime", 0);
-    m.apply(zero, [0.7, 0.7, 0.7, 0.7, 0.7, 0.7], 1, "realtime", 0);
+    m.apply(zero, [0.2, 0.2, 0.2, 0.2, 0.2, 0.2], { dt: 1, kind: "realtime", now: 0 });
+    m.apply(zero, [0.7, 0.7, 0.7, 0.7, 0.7, 0.7], { dt: 1, kind: "realtime", now: 0 });
     expect(m.filaments).toEqual([0.7, 0.7, 0.7, 0.7, 0.7, 0.7]);
-    m.apply(zero, null, 1, "realtime", 0);
+    m.apply(zero, null, { dt: 1, kind: "realtime", now: 0 });
     expect(m.filaments).toBeNull();
   });
 
@@ -152,7 +152,7 @@ describe("Mixer filaments", () => {
     const r = [0, 0.2, 0.4, 0.6, 0.8, 1];
     let i = 0;
     const m = new Mixer(recipe({ ...filamentRecipe, tau: 0 }), () => r[i++ % r.length]);
-    m.apply(zero, [0.2, 0.3, 0.4, 0.5, 0.6, 0.7], 1, "realtime", 0);
+    m.apply(zero, [0.2, 0.3, 0.4, 0.5, 0.6, 0.7], { dt: 1, kind: "realtime", now: 0 });
     const expected = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7].map((v, j) => v + (r[j] * 2 - 1) * FILAMENT_JITTER);
     expect(m.filaments?.map((f) => +f.toFixed(6))).toEqual(expected.map((f) => +f.toFixed(6)));
   });
@@ -163,10 +163,10 @@ describe("Mixer glide", () => {
 
   it("moves a minute record's channels and filaments to their new values over the glide", () => {
     const m = new Mixer(flat, () => 0.5);
-    m.apply(zero, [0, 0, 0, 0, 0, 0], 60, "minute", 0);
+    m.apply(zero, [0, 0, 0, 0, 0, 0], { dt: 60, kind: "minute", now: 0 });
     // The first sample has nothing to glide from.
     expect(m.values.flow).toBe(0);
-    m.apply({ ...zero, cpu: 0.6 }, [0.6, 0.6, 0.6, 0.6, 0.6, 0.6], 60, "minute", 0);
+    m.apply({ ...zero, cpu: 0.6 }, [0.6, 0.6, 0.6, 0.6, 0.6, 0.6], { dt: 60, kind: "minute", now: 0 });
     expect(m.values.flow).toBe(0);
     expect(m.filaments?.[0]).toBe(0);
     expect(m.tick(TICK_S, 2000)).toBe(true);
@@ -182,13 +182,13 @@ describe("Mixer glide", () => {
 
   it("starts the next sample from where the glide is, and steps realtime samples at once", () => {
     const m = new Mixer(flat, () => 0.5);
-    m.apply(zero, null, 60, "minute", 0);
-    m.apply({ ...zero, cpu: 0.6 }, null, 60, "minute", 0);
-    m.apply({ ...zero, cpu: 0 }, null, 60, "minute", 30_000);
+    m.apply(zero, null, { dt: 60, kind: "minute", now: 0 });
+    m.apply({ ...zero, cpu: 0.6 }, null, { dt: 60, kind: "minute", now: 0 });
+    m.apply({ ...zero, cpu: 0 }, null, { dt: 60, kind: "minute", now: 30_000 });
     expect(m.values.flow).toBeCloseTo(0.3, 6);
     m.tick(TICK_S, 60_000);
     expect(m.values.flow).toBeCloseTo(0.15, 6);
-    m.apply({ ...zero, cpu: 1 }, null, 1, "realtime", 60_000);
+    m.apply({ ...zero, cpu: 1 }, null, { dt: 1, kind: "realtime", now: 60_000 });
     expect(m.values.flow).toBe(1);
     expect(m.tick(TICK_S, 90_000)).toBe(false);
     expect(m.values.flow).toBe(1);
@@ -196,8 +196,8 @@ describe("Mixer glide", () => {
 
   it("does not report moves too small to change a frame", () => {
     const m = new Mixer(flat, () => 0.5);
-    m.apply(zero, null, 60, "minute", 0);
-    m.apply({ ...zero, cpu: 0.01 }, null, 60, "minute", 0);
+    m.apply(zero, null, { dt: 60, kind: "minute", now: 0 });
+    m.apply({ ...zero, cpu: 0.01 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(m.tick(TICK_S, 2000)).toBe(false);
     m.tick(TICK_S, 60_000);
     expect(m.values.flow).toBeCloseTo(0.01, 6);
@@ -205,13 +205,13 @@ describe("Mixer glide", () => {
 
   it("switches filaments that start or stop at once, and applies everything at once with glide 0", () => {
     const m = new Mixer(flat, () => 0.5);
-    m.apply(zero, null, 60, "minute", 0);
-    m.apply(zero, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], 60, "minute", 0);
+    m.apply(zero, null, { dt: 60, kind: "minute", now: 0 });
+    m.apply(zero, [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], { dt: 60, kind: "minute", now: 0 });
     expect(m.filaments?.[0]).toBe(0.5);
 
     const steps = new Mixer({ ...flat, glide: 0 }, () => 0.5);
-    steps.apply(zero, null, 60, "minute", 0);
-    steps.apply({ ...zero, cpu: 0.6 }, null, 60, "minute", 0);
+    steps.apply(zero, null, { dt: 60, kind: "minute", now: 0 });
+    steps.apply({ ...zero, cpu: 0.6 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(steps.values.flow).toBe(0.6);
   });
 });
@@ -225,7 +225,7 @@ describe("Mixer pulse scattering", () => {
     // First at 0.2 × 5 s; Poisson(2 × 0.5) draws 0.9, 0.9 → 2 (the cap); offsets 0.5 and 0.1 of the 26 s
     // the two 12 s gaps leave of the window, sorted; then the strengths.
     const m = new Mixer(noGlide, sequence(0.2, 0.9, 0.9, 0.5, 0.1, 0.75, 0));
-    m.apply({ ...zero, burst: 0.5 }, null, 60, "minute", 0);
+    m.apply({ ...zero, burst: 0.5 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(m.values.pulse).toBe(0);
     expect(m.tick(1, 999)).toBe(false);
     expect(m.tick(1, 1000)).toBe(true);
@@ -249,7 +249,7 @@ describe("Mixer pulse scattering", () => {
     // 0.5, 0.01 → 1; that one is due a gap of 11 s after the first, at 15.995 s, fired at 16 s, at the
     // weakest strength.
     const m = new Mixer({ ...noGlide, pulseDecay: 9 }, sequence(0.999, 0.5, 0.01, 0, 0));
-    m.apply({ ...zero, burst: 1 }, null, 60, "minute", 0);
+    m.apply({ ...zero, burst: 1 }, null, { dt: 60, kind: "minute", now: 0 });
     const rises: number[] = [];
     for (let t = TICK_S * 1000; t <= 60_000; t += TICK_S * 1000) {
       const decayed = m.values.pulse * Math.exp(-TICK_S / 9);
@@ -261,19 +261,19 @@ describe("Mixer pulse scattering", () => {
 
   it("schedules nothing invisible, and no later pulses at rate 0", () => {
     const quiet = new Mixer(noGlide, sequence(0));
-    quiet.apply({ ...zero, burst: 0.004 }, null, 60, "minute", 0);
+    quiet.apply({ ...zero, burst: 0.004 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(quiet.tick(1, 10_000)).toBe(false);
 
     // 0.01 is visible, but 0.4 × 0.01 would not be.
     const faint = new Mixer(noGlide, () => 0.5);
-    faint.apply({ ...zero, burst: 0.01 }, null, 60, "minute", 0);
+    faint.apply({ ...zero, burst: 0.01 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(faint.tick(0, 5000)).toBe(true);
     expect(faint.values.pulse).toBe(0.01);
     expect(faint.tick(10, 15_000)).toBe(true);
     for (let t = 17_000; t <= 60_000; t += 2000) expect(faint.tick(2, t)).toBe(false);
 
     const once = new Mixer({ ...noGlide, pulseScatter: { ...DEFAULT_PULSE_SCATTER, rate: 0 } }, () => 0.5);
-    once.apply({ ...zero, burst: 1 }, null, 60, "minute", 0);
+    once.apply({ ...zero, burst: 1 }, null, { dt: 60, kind: "minute", now: 0 });
     once.tick(0, 5000);
     expect(once.values.pulse).toBe(1);
     once.tick(1000, 100_000);
@@ -282,7 +282,7 @@ describe("Mixer pulse scattering", () => {
 
   it("raises the pulse at once with jitter 0, and only once with max 0", () => {
     const m = new Mixer({ ...noGlide, pulseScatter: { ...DEFAULT_PULSE_SCATTER, jitter: 0, max: 0 } }, () => 0.5);
-    m.apply({ ...zero, burst: 0.7 }, null, 60, "minute", 0);
+    m.apply({ ...zero, burst: 0.7 }, null, { dt: 60, kind: "minute", now: 0 });
     expect(m.values.pulse).toBe(0.7);
     m.tick(1000, 1000);
     for (let t = 2000; t <= 60_000; t += 2000) expect(m.tick(2, t)).toBe(false);
@@ -291,8 +291,8 @@ describe("Mixer pulse scattering", () => {
   it("raises a pending first pulse when the next sample comes first, and drops the later ones", () => {
     for (const kind of ["minute", "realtime", "seed"] as const) {
       const m = new Mixer(noGlide, () => 0.5);
-      m.apply({ ...zero, burst: 1 }, null, 60, "minute", 0);
-      m.apply(zero, null, 1, kind, 1000);
+      m.apply({ ...zero, burst: 1 }, null, { dt: 60, kind: "minute", now: 0 });
+      m.apply(zero, null, { dt: 1, kind: kind, now: 1000 });
       expect(m.values.pulse).toBe(1);
       m.tick(1000, 1_000_000);
       expect(m.tick(0, 1_000_000)).toBe(false);
@@ -302,7 +302,7 @@ describe("Mixer pulse scattering", () => {
 
   it("drops every pending pulse on request", () => {
     const m = new Mixer(noGlide, () => 0.5);
-    m.apply({ ...zero, burst: 1 }, null, 60, "minute", 0);
+    m.apply({ ...zero, burst: 1 }, null, { dt: 60, kind: "minute", now: 0 });
     m.dropPulses();
     for (let t = 2000; t <= 60_000; t += 2000) expect(m.tick(2, t)).toBe(false);
     expect(m.values.pulse).toBe(0);
