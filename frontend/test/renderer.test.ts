@@ -320,6 +320,16 @@ describe("Renderer", () => {
     expect(renderer.halfFloat).toBe(false);
   });
 
+  it("retries a failed 8-bit pair once before giving up", () => {
+    let checks = 0;
+    const status = () => (++checks === 1 ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE");
+    const { gl, calls } = createFakeGl({ overrides: { checkFramebufferStatus: status } });
+    const renderer = new Renderer(gl, 10);
+    expect(() => renderer.resize(800, 600)).not.toThrow();
+    expect(callsTo(calls, "texImage2D").map(([, , format]) => format)).toEqual(["RGBA8", "RGBA8", "RGBA8", "RGBA8"]);
+    expect(renderer.halfFloat).toBe(false);
+  });
+
   it("skips resizing while the context is lost, keeping half-float trails for after the restore", () => {
     let lost = true;
     const { gl, calls } = createFakeGl({ halfFloat: true, complete: { RGBA16F: false, RGBA8: false }, overrides: { isContextLost: () => lost } });

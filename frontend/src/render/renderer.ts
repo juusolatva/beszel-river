@@ -134,10 +134,13 @@ export class Renderer {
     this.trailTime = 0;
   }
 
-  /** Both trail targets; half-float ones advertised but not renderable fall back to 8-bit for good. */
+  /**
+   * Both trail targets. Half-float ones advertised but not renderable fall back to 8-bit for good; a
+   * failed 8-bit pair is retried once, as it may have failed only for the moment.
+   */
   private createTargets(width: number, height: number): [Target, Target] {
-    const half = this.half ? this.targetPair(width, height, true) : null;
-    if (half) return half;
+    const first = this.targetPair(width, height, this.half);
+    if (first) return first;
     this.half = false;
     const pair = this.targetPair(width, height, false);
     if (!pair) throw new Error("Cannot create render targets");
