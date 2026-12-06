@@ -11,7 +11,8 @@
 # HSTS. If the site sends its own Content-Security-Policy too, browsers enforce both, so a site policy
 # stricter than the container's must still allow inline styles. An encode directive for the whole site
 # would also compress /river/stream; give it a matcher that leaves that path out.
-# Caddy has no per-IP connection limit (see Caddyfile).
+# Caddy has no per-client limit on open streams; set the container's MAX_STREAMS_PER_CLIENT and
+# TRUST_FORWARDED_FOR (see Caddyfile).
 
 # Relative URLs in the page need the trailing slash.
 redir /river /river/ 308

@@ -18,6 +18,12 @@ export interface Config {
   staticDir: string | undefined;
   /** Port for `/healthz` alone on 127.0.0.1; unset keeps `/healthz` on the main listener. */
   healthPort: number | undefined;
+  /** Concurrent streams in total. */
+  maxStreams: number;
+  /** Concurrent streams per IPv4 address or IPv6 /64; unset for no per-client limit. */
+  maxStreamsPerClient: number | undefined;
+  /** Count clients by the proxy's `X-Forwarded-For`; only with `maxStreamsPerClient`. */
+  trustForwardedFor: boolean;
 }
 
 /** Reads and validates the environment; throws one error listing every problem. */
@@ -45,6 +51,12 @@ export function loadConfig(env: NodeJS.ProcessEnv, now = new Date()): Config {
   const healthPort = optionalPort(env, "HEALTH_PORT", errors);
   if (healthPort !== undefined && healthPort === port) errors.push("HEALTH_PORT must differ from BIND_PORT");
 
+  const maxStreams = optionalCount(env, "MAX_STREAMS", errors) ?? 500;
+  const maxStreamsPerClient = optionalCount(env, "MAX_STREAMS_PER_CLIENT", errors);
+  const trust = env.TRUST_FORWARDED_FOR?.trim() || "false";
+  if (trust !== "true" && trust !== "false") errors.push(`TRUST_FORWARDED_FOR must be "true" or "false", got "${trust}"`);
+  if (trust === "true" && maxStreamsPerClient === undefined) errors.push("TRUST_FORWARDED_FOR needs MAX_STREAMS_PER_CLIENT, the only limit that uses it");
+
   const salt = value("STREAM_SALT");
   if (salt && salt.length < 16) errors.push("STREAM_SALT must be at least 16 characters");
 
@@ -58,9 +70,30 @@ export function loadConfig(env: NodeJS.ProcessEnv, now = new Date()): Config {
     mixFile: value("MIX_FILE", "mix.json"),
     staticDir: env.STATIC_DIR?.trim() || undefined,
     healthPort,
+    maxStreams,
+    maxStreamsPerClient,
+    trustForwardedFor: trust === "true",
   };
   if (errors.length > 0) throw new Error(`Invalid configuration:\n  ${errors.join("\n  ")}`);
   return config;
+}
+
+/** Settings worth a warning at startup that do not stop it. */
+export function configWarnings(config: Config): string[] {
+  const warnings: string[] = [];
+  if (config.staticDir !== undefined && config.healthPort === undefined) {
+    // The container sets HEALTH_PORT; a proxy that forwards every path to the page would expose /healthz.
+    warnings.push("STATIC_DIR is set without HEALTH_PORT, so /healthz is served next to the page; set HEALTH_PORT to keep it on loopback");
+  }
+  return warnings;
+}
+
+function optionalCount(env: NodeJS.ProcessEnv, name: string, errors: string[]): number | undefined {
+  const raw = env[name]?.trim();
+  if (!raw) return undefined;
+  const count = Number(raw);
+  if (!Number.isSafeInteger(count) || count < 1) errors.push(`${name} must be a whole number of at least 1, got "${raw}"`);
+  return count;
 }
 
 function optionalPort(env: NodeJS.ProcessEnv, name: string, errors: string[]): number | undefined {

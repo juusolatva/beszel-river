@@ -2,7 +2,8 @@
 
 The proxy under test runs with host networking, with its upstream port changed from 8787 to a stub
 that stands in for the container: it serves a page, an asset and an SSE stream, records the paths it
-is asked for, and notices when the proxy closes a stream's upstream connection. With SOURCE=realtime
+is asked for and the X-Forwarded-For of each stream request, and notices when the proxy closes a
+stream's upstream connection. With SOURCE=realtime
 the container polls the hub only while it has viewers, so a proxy that kept upstream streams open
 after the browser left would keep the hub polling every agent.
 """
@@ -33,6 +34,7 @@ class Upstream:
 
     def __init__(self):
         self.paths = []
+        self.forwarded_for = []
         self.open_streams = 0
         self.lock = threading.Lock()
         upstream = self
@@ -48,6 +50,8 @@ class Upstream:
                     upstream.paths.append(self.path)
                 files = {"/": ("text/html; charset=utf-8", PAGE), "/assets/app.js": ("text/javascript; charset=utf-8", SCRIPT)}
                 if self.path == "/stream":
+                    with upstream.lock:
+                        upstream.forwarded_for.append(self.headers.get_all("X-Forwarded-For"))
                     self.stream()
                 elif self.path in files:
                     content_type, body = files[self.path]
@@ -131,6 +135,7 @@ def wait_ready(port, tls, host="127.0.0.1", seconds=30):
 def check(upstream, port, prefix, tls, hsts, redirect_status=None, host="127.0.0.1"):
     """The page, an asset, a 404 and the stream through the proxy at prefix ("" or "/river")."""
     upstream.paths.clear()
+    upstream.forwarded_for.clear()
     status, headers, body = get(port, prefix + "/", tls, host)
     assert status == 200, status
     assert headers.get("content-encoding") == "gzip", headers
@@ -147,7 +152,9 @@ def check(upstream, port, prefix, tls, hsts, redirect_status=None, host="127.0.0
 
     connection = connect(port, tls, host)
     try:
-        connection.request("GET", prefix + "/stream", headers={"Accept-Encoding": "gzip"})
+        # A viewer's own X-Forwarded-For must not reach the container, which can count viewers by it.
+        connection.request("GET", prefix + "/stream", headers={"Accept-Encoding": "gzip", "X-Forwarded-For": "198.51.100.7"})
+        viewer = connection.sock.getsockname()[0]
         response = connection.getresponse()
         assert response.status == 200, response.status
         assert "content-encoding" not in {k.lower() for k, _ in response.getheaders()}, response.getheaders()
@@ -166,5 +173,6 @@ def check(upstream, port, prefix, tls, hsts, redirect_status=None, host="127.0.0
     while upstream.open_streams:
         assert time.monotonic() < deadline, "the proxy kept the upstream stream open after the viewer left"
         time.sleep(0.1)
+    assert upstream.forwarded_for == [[viewer]], (upstream.forwarded_for, viewer)
     # The prefix is stripped: the container only knows its own paths.
     assert upstream.paths == ["/", "/assets/app.js", "/missing", "/stream"], upstream.paths

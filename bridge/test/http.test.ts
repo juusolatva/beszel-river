@@ -1,7 +1,7 @@
-import { Agent, createServer, get, type Server } from "node:http";
+import { Agent, createServer, get, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { closer } from "../src/http.js";
+import { addressKey, clientKey, closer } from "../src/http.js";
 import { preconnect, within } from "./sockets.js";
 
 let server: Server | undefined;
@@ -38,6 +38,56 @@ function fetchBody(base: string): Promise<{ body: string; aborted: boolean }> {
     }).on("error", reject);
   });
 }
+
+describe("addressKey", () => {
+  it.each([
+    ["192.0.2.7", "192.0.2.7"],
+    ["::ffff:192.0.2.7", "192.0.2.7"],
+    ["::FFFF:192.0.2.7", "192.0.2.7"],
+    ["::ffff:c000:207", "192.0.2.7"],
+    ["0:0:0:0:0:FFFF:C000:0207", "192.0.2.7"],
+    ["::ffff:0:192.0.2.7", "0:0:0:0::/64"],
+    ["2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"],
+    ["2001:0DB8:0001:0002:ffff::1", "2001:db8:1:2::/64"],
+    ["2001:db8::1", "2001:db8:0:0::/64"],
+    ["2001:db8:0:0::2", "2001:db8:0:0::/64"],
+    ["fe80::1%eth0", "fe80:0:0:0::/64"],
+    ["::1", "0:0:0:0::/64"],
+    ["::", "0:0:0:0::/64"],
+    ["2001:db8::", "2001:db8:0:0::/64"],
+    // The dotted quad fills two groups, so the fourth group is 2, not 1.
+    ["::1:2:3:4:192.0.2.7", "0:0:1:2::/64"],
+    ["64:ff9b::192.0.2.7", "64:ff9b:0:0::/64"],
+  ])("keys %s as %s", (address, key) => {
+    expect(addressKey(address)).toBe(key);
+  });
+
+  it.each(["", "unknown", "192.0.2.256", "2001:db8::1::2", "[2001:db8::1]", "192.0.2.7:443"])("rejects %j", (address) => {
+    expect(addressKey(address)).toBeNull();
+  });
+});
+
+describe("clientKey", () => {
+  const request = (forwardedFor: string | string[] | undefined, remoteAddress: string | null = "127.0.0.1") =>
+    ({ headers: forwardedFor === undefined ? {} : { "x-forwarded-for": forwardedFor }, socket: { remoteAddress: remoteAddress ?? undefined } }) as unknown as IncomingMessage;
+
+  it("uses the connection's address unless X-Forwarded-For is trusted", () => {
+    expect(clientKey(request("192.0.2.7"), false)).toEqual({ key: "127.0.0.1", fallback: false });
+    expect(clientKey(request(undefined, "2001:db8::5"), false)).toEqual({ key: "2001:db8:0:0::/64", fallback: false });
+  });
+
+  it("takes the last X-Forwarded-For entry, the one the proxy added", () => {
+    expect(clientKey(request("192.0.2.7"), true)).toEqual({ key: "192.0.2.7", fallback: false });
+    expect(clientKey(request("198.51.100.1, 2001:db8:1:2::9"), true)).toEqual({ key: "2001:db8:1:2::/64", fallback: false });
+    expect(clientKey(request(["198.51.100.1", "192.0.2.7"]), true)).toEqual({ key: "192.0.2.7", fallback: false });
+  });
+
+  it("falls back to the connection's address, flagged, when the header is missing or not an address", () => {
+    expect(clientKey(request(undefined), true)).toEqual({ key: "127.0.0.1", fallback: true });
+    expect(clientKey(request("192.0.2.7, junk"), true)).toEqual({ key: "127.0.0.1", fallback: true });
+    expect(clientKey(request(undefined, null), true)).toEqual({ key: "", fallback: true });
+  });
+});
 
 describe("closer", () => {
   it("lets a response in progress finish, then closes its keep-alive connection", async () => {

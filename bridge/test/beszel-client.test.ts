@@ -126,6 +126,16 @@ describe("BeszelClient", () => {
     expect(client.connected).toBe(false);
   });
 
+  it("keeps the login after a 401 on either client, which may answer a request sent with an older token", async () => {
+    const client = new BeszelClient(URL, { kind: "password", email: "bridge@example.com", password: "pw" });
+    client.pb.authStore.save("token-2", null);
+    const unauthorized = { fetch: () => Promise.resolve(new Response("{}", { status: 401 })) };
+    await expect(client.pb.send("/api/collections/systems/records", unauthorized)).rejects.toMatchObject({ status: 401 });
+    await expect(client.rt.send("/api/realtime", unauthorized)).rejects.toMatchObject({ status: 401 });
+    expect(client.pb.authStore.token).toBe("token-2");
+    expect(client.rt.authStore.token).toBe("token-2");
+  });
+
   it("closes both realtime connections even when unsubscribing fails", async () => {
     const client = new BeszelClient(URL, { kind: "password", email: "bridge@example.com", password: "pw" });
     const pbUnsubscribe = vi.spyOn(client.pb.realtime, "unsubscribe").mockRejectedValue(new Error("gone"));

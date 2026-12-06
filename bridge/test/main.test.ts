@@ -4,7 +4,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/config.js", () => ({ loadConfig: vi.fn() }));
+vi.mock("../src/config.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../src/config.js")>()), loadConfig: vi.fn() }));
 
 const reachedListener = new Error("Stopped at the listener boundary");
 let directory: string;
@@ -39,6 +39,9 @@ async function interceptStartup(mixFile: string, staticDir?: string) {
     mixFile,
     staticDir,
     healthPort: undefined,
+    maxStreams: 500,
+    maxStreamsPerClient: undefined,
+    trustForwardedFor: false,
   });
   // Stop valid startup before sockets, timers, signal handlers or hub requests.
   const listen = vi.spyOn(StreamServer.prototype, "listen").mockRejectedValue(reachedListener);

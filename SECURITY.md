@@ -81,8 +81,9 @@ through an unintended workflow, artifact or cache path.
   Static serving uses the validated build loaded at startup. Routing and proxy
   normalization must not bypass route restrictions or connection limits.
 - SSE clients must have bounded resource use and reliable disconnect cleanup.
-  Current bridge defaults are 500 streams, 256 KiB queued output per response
-  and a 10-second drain timeout; blocked clients must not stall healthy clients
+  Current bridge defaults are 500 streams (`MAX_STREAMS`), no per-client limit
+  (`MAX_STREAMS_PER_CLIENT`), 256 KiB queued output per response and a
+  10-second drain timeout; blocked clients must not stall healthy clients
   or accumulate per-client frame histories.
 - The public page uses same-origin resources and no inline scripts. Its CSP
   permits inline styles only; security headers must survive proxying and error
@@ -121,10 +122,13 @@ filament enablement or exposure of the recipe remains reportable.
 
 ## Known Limitations and Compensating Controls
 
-nginx limits concurrent streams to eight per IPv4 address or IPv6 /64. The shipped
-Caddy configurations have no per-client limit; only the bridge's global cap
-applies. Multiple prefixes can exhaust nginx-protected capacity too. These are
-known availability limitations, not blanket denial-of-service exclusions.
+nginx limits concurrent streams to eight per IPv4 address or IPv6 /64. Caddy has
+no such limit; its configurations rely on the bridge's optional per-client limit
+(`MAX_STREAMS_PER_CLIENT` with `TRUST_FORWARDED_FOR`), and without it only the
+global cap applies. Trusting `X-Forwarded-For` is safe only where nothing but the
+proxy reaches the bridge. Multiple addresses or prefixes can still exhaust the
+global cap behind either proxy. These are known availability limitations, not
+blanket denial-of-service exclusions.
 
 Loopback binding, private container networks, read-only filesystems, dropped
 capabilities and the systemd sandbox reduce exposure only where configured.

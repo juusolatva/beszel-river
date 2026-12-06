@@ -20,7 +20,7 @@
     "vitest": "5.0.5"
   },
   "dependencies": {
-    "eventsource": "5.1.3",
-    "pocketbase": "0.28.1"
+    "eventsource": "5.1.5",
+    "pocketbase": "0.29.0"
   }
 }
