@@ -168,13 +168,18 @@ export class StreamSet {
       this.derive(slot);
       this.chroma[index] = slot.chroma;
       slot.rebuildCenters();
-      if (!slot.inFrame && slot.presence < DRAIN_PRESENCE && this.canRelease(slot, index)) {
+      if (this.drained(slot, index)) {
         this.release(slot);
         released = true;
       }
     }
     // Retry only when capacity changes; an idle bridge need not send another frame.
     if (released && this.pending) this.apply(this.pending);
+  }
+
+  /** Whether a removed stream has faded below `DRAIN_PRESENCE` and the release policy lets its slot go. */
+  private drained(slot: StreamSlot, index: number): boolean {
+    return !slot.inFrame && slot.presence < DRAIN_PRESENCE && this.canRelease(slot, index);
   }
 
   private easeChannels(slot: StreamSlot, s: Stream, dt: number): void {
@@ -275,7 +280,7 @@ export class StreamSet {
     let total = 0;
     for (let s = 0; s < MAX_STREAMS; s++) {
       const slot = this.slots[s];
-      if (!slot.used || !slot.inFrame || !slot.latest) continue;
+      if (!inLayout(slot)) continue;
       let i = count++;
       for (; i > 0 && ordered[i - 1].order > slot.order; i--) ordered[i] = ordered[i - 1];
       ordered[i] = slot;
@@ -291,6 +296,11 @@ export class StreamSet {
       cumulative += w;
     }
   }
+}
+
+/** Whether `slot` takes part in the layout: a stream in the current frame. */
+function inLayout(slot: StreamSlot): boolean {
+  return slot.used && slot.inFrame && slot.latest !== null;
 }
 
 /** A band's share of the width, before normalizing. */

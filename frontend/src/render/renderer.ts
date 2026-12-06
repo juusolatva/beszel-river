@@ -75,7 +75,7 @@ export class Renderer {
     const vao = gl.createVertexArray() as WebGLVertexArrayObject | null;
     const cornerBuffer = gl.createBuffer() as WebGLBuffer | null;
     const instanceBuffer = gl.createBuffer() as WebGLBuffer | null;
-    if (!vao || !cornerBuffer || !instanceBuffer) {
+    if (!allCreated(vao, cornerBuffer, instanceBuffer)) {
       gl.deleteBuffer(instanceBuffer);
       gl.deleteBuffer(cornerBuffer);
       gl.deleteVertexArray(vao);
@@ -128,22 +128,34 @@ export class Renderer {
     const { gl } = this;
     if (gl.isContextLost()) return;
     if (this.targets) for (const target of this.targets) deleteTarget(gl, target);
-
-    let a = createTarget(gl, width, height, this.half);
-    let b = createTarget(gl, width, height, this.half);
-    if (!a || !b) {
-      // Half-float targets advertised but not renderable: fall back to 8-bit.
-      if (a) deleteTarget(gl, a);
-      if (b) deleteTarget(gl, b);
-      this.half = false;
-      a = createTarget(gl, width, height, false);
-      b = createTarget(gl, width, height, false);
-    }
-    if (!a || !b) throw new Error("Cannot create render targets");
-    this.targets = [a, b];
+    this.targets = this.createTargets(width, height);
     this.width = width;
     this.height = height;
     this.trailTime = 0;
+  }
+
+  /**
+   * Both trail targets. Half-float ones advertised but not renderable fall back to 8-bit for good; a
+   * failed 8-bit pair is retried once, as it may have failed only for the moment.
+   */
+  private createTargets(width: number, height: number): [Target, Target] {
+    const first = this.targetPair(width, height, this.half);
+    if (first) return first;
+    this.half = false;
+    const pair = this.targetPair(width, height, false);
+    if (!pair) throw new Error("Cannot create render targets");
+    return pair;
+  }
+
+  /** Two targets of one format, or null, leaving nothing behind, when either cannot be made. */
+  private targetPair(width: number, height: number, half: boolean): [Target, Target] | null {
+    const { gl } = this;
+    const a = createTarget(gl, width, height, half);
+    const b = createTarget(gl, width, height, half);
+    if (a && b) return [a, b];
+    if (a) deleteTarget(gl, a);
+    if (b) deleteTarget(gl, b);
+    return null;
   }
 
   /**
@@ -227,38 +239,49 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // Particles, added on top. A GPU source draws every slot below its horizon: only the GPU knows the live count.
-    if (source) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      try {
-        source.draw(aspect, this.gpuPixelRatio, this.gpuHue, this.gpuIntensity, depositScale, 1 / this.height);
-      } finally {
-        gl.disable(gl.BLEND);
-      }
-    } else if (this.pool && this.pool.drawCount > 0) {
-      const pool = this.pool;
-      const particles = this.particles!;
-      if (!this.uploaded) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, pool.instances, 0, pool.drawCount * INSTANCE_FLOATS);
-        this.uploaded = true;
-      }
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      gl.useProgram(particles.program);
-      gl.uniform1f(particles.uniform("u_aspect"), aspect);
-      gl.uniform1f(particles.uniform("u_pixel"), 1 / this.height);
-      gl.uniform1f(particles.uniform("u_sizeScale"), this.sizeScale);
-      gl.uniform1f(particles.uniform("u_lightness"), LOOK.lightness);
-      gl.uniform1fv(particles.uniform("u_chroma"), this.chroma!);
-      // Match the trail decay at any frame rate, retaining the original deposit at 60 Hz.
-      gl.uniform1f(particles.uniform("u_depositScale"), depositScale);
-      gl.bindVertexArray(this.particleVao);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, pool.drawCount);
-      gl.disable(gl.BLEND);
-    }
+    if (source) this.drawSource(source, aspect, depositScale);
+    else if (this.pool && this.pool.drawCount > 0) this.drawPool(this.pool, aspect, depositScale);
 
     targets[0] = next;
     targets[1] = previous;
   }
+
+  private drawSource(source: GpuDrawSource, aspect: number, depositScale: number): void {
+    const { gl } = this;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    try {
+      source.draw(aspect, this.gpuPixelRatio, this.gpuHue, this.gpuIntensity, depositScale, 1 / this.height);
+    } finally {
+      gl.disable(gl.BLEND);
+    }
+  }
+
+  private drawPool(pool: ParticleInstances, aspect: number, depositScale: number): void {
+    const { gl } = this;
+    const particles = this.particles!;
+    if (!this.uploaded) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pool.instances, 0, pool.drawCount * INSTANCE_FLOATS);
+      this.uploaded = true;
+    }
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(particles.program);
+    gl.uniform1f(particles.uniform("u_aspect"), aspect);
+    gl.uniform1f(particles.uniform("u_pixel"), 1 / this.height);
+    gl.uniform1f(particles.uniform("u_sizeScale"), this.sizeScale);
+    gl.uniform1f(particles.uniform("u_lightness"), LOOK.lightness);
+    gl.uniform1fv(particles.uniform("u_chroma"), this.chroma!);
+    // Match the trail decay at any frame rate, retaining the original deposit at 60 Hz.
+    gl.uniform1f(particles.uniform("u_depositScale"), depositScale);
+    gl.bindVertexArray(this.particleVao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, pool.drawCount);
+    gl.disable(gl.BLEND);
+  }
+}
+
+/** Whether every GL object was created; creation returns null on a lost context instead of throwing. */
+function allCreated(...objects: (object | null)[]): boolean {
+  return objects.every((object) => object !== null);
 }

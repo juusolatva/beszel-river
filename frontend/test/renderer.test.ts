@@ -307,6 +307,29 @@ describe("Renderer", () => {
     expect(callsTo(calls, "uniform1f")).toContainEqual([{ uniform: "u_floor" }, 1.5 / 255]);
   });
 
+  it("deletes a half-float target whose pair failed before falling back to 8-bit", () => {
+    let checks = 0;
+    const status = () => (++checks === 2 ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE");
+    const { gl, calls } = createFakeGl({ halfFloat: true, overrides: { checkFramebufferStatus: status } });
+    const renderer = new Renderer(gl, 10);
+    renderer.resize(800, 600);
+    expect(callsTo(calls, "texImage2D").map(([, , format]) => format)).toEqual(["RGBA16F", "RGBA16F", "RGBA8", "RGBA8"]);
+    // The incomplete one is deleted where it was made, the complete one by the fallback.
+    expect(callsTo(calls, "deleteTexture")).toHaveLength(2);
+    expect(callsTo(calls, "deleteFramebuffer")).toHaveLength(2);
+    expect(renderer.halfFloat).toBe(false);
+  });
+
+  it("retries a failed 8-bit pair once before giving up", () => {
+    let checks = 0;
+    const status = () => (++checks === 1 ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE");
+    const { gl, calls } = createFakeGl({ overrides: { checkFramebufferStatus: status } });
+    const renderer = new Renderer(gl, 10);
+    expect(() => renderer.resize(800, 600)).not.toThrow();
+    expect(callsTo(calls, "texImage2D").map(([, , format]) => format)).toEqual(["RGBA8", "RGBA8", "RGBA8", "RGBA8"]);
+    expect(renderer.halfFloat).toBe(false);
+  });
+
   it("skips resizing while the context is lost, keeping half-float trails for after the restore", () => {
     let lost = true;
     const { gl, calls } = createFakeGl({ halfFloat: true, complete: { RGBA16F: false, RGBA8: false }, overrides: { isContextLost: () => lost } });

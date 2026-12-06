@@ -164,6 +164,12 @@ describe("GPU request and retention policy", () => {
       expect(() => life.advanceTime(invalid)).toThrow("GPU step");
       expect(() => life.prepare(invalid, streams, 100)).toThrow("GPU step");
     }
+    // The supported range's ends, and a negative zero, are accepted as they are.
+    for (const valid of [1 / 256, Math.fround(LOOK.maxDt), -0]) {
+      expect(life.advanceTime(valid)).toBeUndefined();
+      expect(() => life.prepare(valid, streams, 100)).not.toThrow();
+    }
+    for (const invalid of [Math.fround(1 / 256) * (1 - 2 ** -20), -1 / 256]) expect(() => life.advanceTime(invalid)).toThrow("GPU step");
     expect(() => life.advanceTime(1 / 240)).not.toThrow();
     expect(() => life.advanceTime(0)).not.toThrow();
     (life as unknown as { time: number }).time = 2 ** 31;
