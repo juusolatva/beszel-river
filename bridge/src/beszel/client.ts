@@ -31,6 +31,10 @@ export class BeszelClient {
     // The bridge runs overlapping requests on purpose; the SDK would otherwise cancel duplicates.
     this.pb.autoCancellation(false);
     this.rt.autoCancellation(false);
+    // rt holds a copy of pb's login and follows pb alone. The SDK would otherwise clear its copy on any
+    // 401 there, leaving rt_metrics logged out until pb's next change (up to the 6 h refresh). On pb the
+    // same auto-clear does what login() does on failure anyway.
+    this.rt.autoClearAuthStore(false);
     this.pb.authStore.onChange((token, record) => this.rt.authStore.save(token, record));
   }
 

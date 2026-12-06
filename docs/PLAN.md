@@ -14,7 +14,7 @@ A public web page showing a continuous river of rainbow-coloured particles with 
 | Compiler | `typescript` 7.0.2 | Type-checking everywhere; emits the bridge build. |
 | Bridge dev runner | `tsx` 4.23.15 | Watch mode without a build step. |
 | Bridge HTTP | `node:http`, no framework | A few fixed routes: `/stream`, `/healthz` and, with `STATIC_DIR`, the page's files loaded at startup. |
-| Beszel client | `pocketbase` 0.28.1 + `eventsource` 5.1.3 | The SDK handles login refresh and realtime reconnects; Node needs an `EventSource` polyfill for it. |
+| Beszel client | `pocketbase` 0.29.0 + `eventsource` 5.1.5 | The SDK handles login refresh and realtime reconnects; Node needs an `EventSource` polyfill for it. |
 | Browser transport | Server-Sent Events | One-way, browser `EventSource` reconnects by itself, simple through nginx. |
 | Frontend build | `vite` 8.3.4 | Dev server with proxy, static production build. |
 | Rendering | Raw WebGL2, no library | Small needs: a few shaders and two framebuffers. |
