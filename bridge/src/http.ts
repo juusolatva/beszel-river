@@ -3,23 +3,37 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 
 /**
  * The key a per-client limit counts `address` under, like the nginx configs' `river_client_key`: an IPv4
- * address in full (also when IPv4-mapped), an IPv6 address by its /64, so rotating through one prefix
- * does not multiply the limit. Null when `address` is not an IP address.
+ * address in full (also when IPv4-mapped, in either notation), an IPv6 address by its /64, so rotating
+ * through one prefix does not multiply the limit. Null when `address` is not an IP address.
  */
 export function addressKey(address: string): string | null {
   const bare = address.split("%", 1)[0];
   if (isIPv4(bare)) return bare;
   if (!isIPv6(bare)) return null;
-  const lower = bare.toLowerCase();
-  if (lower.startsWith("::ffff:") && isIPv4(lower.slice(7))) return lower.slice(7);
-  const [head, tail] = lower.split("::");
-  const groups = (part: string | undefined): string[] => (part ? part.split(":") : []);
-  const left = groups(head);
-  const right = groups(tail);
-  // A trailing dotted quad fills the last two groups.
-  const rightWords = right.length + (right.at(-1)?.includes(".") ? 1 : 0);
-  const words = tail === undefined ? left : [...left, ...Array<string>(8 - left.length - rightWords).fill("0"), ...right];
-  return `${words.slice(0, 4).map((word) => Number.parseInt(word, 16).toString(16)).join(":")}::/64`;
+  const words = ipv6Words(bare);
+  // ::ffff:192.0.2.7 and ::ffff:c000:207 are the same IPv4 viewer; as IPv6 they would share ::/64.
+  if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+    return [words[6] >> 8, words[6] & 0xff, words[7] >> 8, words[7] & 0xff].join(".");
+  }
+  return `${words.slice(0, 4).map((word) => word.toString(16)).join(":")}::/64`;
+}
+
+/** The eight 16-bit groups of an address `isIPv6` accepted. */
+function ipv6Words(address: string): number[] {
+  const parse = (part: string): number[] =>
+    part === ""
+      ? []
+      : part.split(":").flatMap((group) => {
+          if (!group.includes(".")) return [Number.parseInt(group, 16)];
+          // A trailing dotted quad fills the last two groups.
+          const [a, b, c, d] = group.split(".").map(Number);
+          return [(a << 8) | b, (c << 8) | d];
+        });
+  const [head, tail] = address.split("::");
+  const left = parse(head);
+  if (tail === undefined) return left;
+  const right = parse(tail);
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
 }
 
 /**
