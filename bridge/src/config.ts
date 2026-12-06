@@ -28,53 +28,33 @@ export interface Config {
 
 /** Reads and validates the environment; throws one error listing every problem. */
 export function loadConfig(env: NodeJS.ProcessEnv, now = new Date()): Config {
-  const errors: string[] = [];
-  const value = (name: string, fallback?: string): string => {
-    const v = env[name]?.trim() || fallback;
-    if (v === undefined) errors.push(`${name} is required`);
-    return v ?? "";
-  };
+  const read = new EnvReader(env);
+  const beszelUrl = read.required("BESZEL_URL", "http://127.0.0.1:8090");
+  // Never echo a malformed address: it may contain credentials.
+  if (!isHubUrl(beszelUrl)) read.errors.push("BESZEL_URL must be an http: or https: URL without embedded credentials");
 
-  const beszelUrl = value("BESZEL_URL", "http://127.0.0.1:8090");
-  const url = URL.parse(beszelUrl);
-  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
-    // Never echo a malformed address: it may contain credentials.
-    errors.push("BESZEL_URL must be an http: or https: URL without embedded credentials");
-  }
+  const source = read.choice("SOURCE", ["systems", "realtime"], "systems");
+  const bindPort = read.port("BIND_PORT") ?? 8787;
+  const healthPort = read.port("HEALTH_PORT");
+  if (healthPort === bindPort) read.errors.push("HEALTH_PORT must differ from BIND_PORT");
 
-  const source = value("SOURCE", "systems");
-  if (source !== "systems" && source !== "realtime") errors.push(`SOURCE must be "systems" or "realtime", got "${source}"`);
-
-  const port = Number(value("BIND_PORT", "8787"));
-  if (!Number.isInteger(port) || port < 1 || port > 65535) errors.push(`BIND_PORT must be 1-65535, got "${env.BIND_PORT}"`);
-
-  const healthPort = optionalPort(env, "HEALTH_PORT", errors);
-  if (healthPort !== undefined && healthPort === port) errors.push("HEALTH_PORT must differ from BIND_PORT");
-
-  const maxStreams = optionalCount(env, "MAX_STREAMS", errors) ?? 500;
-  const maxStreamsPerClient = optionalCount(env, "MAX_STREAMS_PER_CLIENT", errors);
-  const trust = env.TRUST_FORWARDED_FOR?.trim() || "false";
-  if (trust !== "true" && trust !== "false") errors.push(`TRUST_FORWARDED_FOR must be "true" or "false", got "${trust}"`);
-  if (trust === "true" && maxStreamsPerClient === undefined) errors.push("TRUST_FORWARDED_FOR needs MAX_STREAMS_PER_CLIENT, the only limit that uses it");
-
-  const salt = value("STREAM_SALT");
-  if (salt && salt.length < 16) errors.push("STREAM_SALT must be at least 16 characters");
+  const limits = loadStreamLimits(read);
+  const salt = read.required("STREAM_SALT");
+  if (salt && salt.length < 16) read.errors.push("STREAM_SALT must be at least 16 characters");
 
   const config: Config = {
     beszelUrl,
-    auth: loadAuth(env, now, errors, value),
-    source: source === "realtime" ? "realtime" : "systems",
-    bindHost: value("BIND_HOST", "127.0.0.1"),
-    bindPort: port,
+    auth: loadAuth(read, now),
+    source,
+    bindHost: read.required("BIND_HOST", "127.0.0.1"),
+    bindPort,
     salt,
-    mixFile: value("MIX_FILE", "mix.json"),
-    staticDir: env.STATIC_DIR?.trim() || undefined,
+    mixFile: read.required("MIX_FILE", "mix.json"),
+    staticDir: read.optional("STATIC_DIR"),
     healthPort,
-    maxStreams,
-    maxStreamsPerClient,
-    trustForwardedFor: trust === "true",
+    ...limits,
   };
-  if (errors.length > 0) throw new Error(`Invalid configuration:\n  ${errors.join("\n  ")}`);
+  if (read.errors.length > 0) throw new Error(`Invalid configuration:\n  ${read.errors.join("\n  ")}`);
   return config;
 }
 
@@ -88,32 +68,73 @@ export function configWarnings(config: Config): string[] {
   return warnings;
 }
 
-function optionalCount(env: NodeJS.ProcessEnv, name: string, errors: string[]): number | undefined {
-  const raw = env[name]?.trim();
-  if (!raw) return undefined;
-  const count = Number(raw);
-  if (!Number.isSafeInteger(count) || count < 1) errors.push(`${name} must be a whole number of at least 1, got "${raw}"`);
-  return count;
+/** Reads environment variables, collecting every problem in `errors` instead of stopping at the first. */
+class EnvReader {
+  readonly errors: string[] = [];
+
+  constructor(private readonly env: NodeJS.ProcessEnv) {}
+
+  /** The trimmed value; blank counts as unset. */
+  optional(name: string): string | undefined {
+    return this.env[name]?.trim() || undefined;
+  }
+
+  /** The value, else `fallback`; an error when neither is set. */
+  required(name: string, fallback?: string): string {
+    const value = this.optional(name) ?? fallback;
+    if (value === undefined) this.errors.push(`${name} is required`);
+    return value ?? "";
+  }
+
+  /** One of `choices`, `fallback` when unset; an error, and `fallback`, for anything else. */
+  choice<T extends string>(name: string, choices: readonly T[], fallback: T): T {
+    const value = this.optional(name) ?? fallback;
+    const chosen = choices.find((choice) => choice === value);
+    if (chosen === undefined) this.errors.push(`${name} must be ${choices.map((choice) => `"${choice}"`).join(" or ")}, got "${value}"`);
+    return chosen ?? fallback;
+  }
+
+  port(name: string): number | undefined {
+    return this.number(name, (port) => Number.isInteger(port) && port >= 1 && port <= 65535, "1-65535");
+  }
+
+  count(name: string): number | undefined {
+    return this.number(name, (count) => Number.isSafeInteger(count) && count >= 1, "a whole number of at least 1");
+  }
+
+  private number(name: string, valid: (value: number) => boolean, expected: string): number | undefined {
+    const raw = this.optional(name);
+    if (raw === undefined) return undefined;
+    const value = Number(raw);
+    if (!valid(value)) this.errors.push(`${name} must be ${expected}, got "${raw}"`);
+    return value;
+  }
 }
 
-function optionalPort(env: NodeJS.ProcessEnv, name: string, errors: string[]): number | undefined {
-  const raw = env[name]?.trim();
-  if (!raw) return undefined;
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) errors.push(`${name} must be 1-65535, got "${raw}"`);
-  return port;
+function loadStreamLimits(read: EnvReader): Pick<Config, "maxStreams" | "maxStreamsPerClient" | "trustForwardedFor"> {
+  const maxStreams = read.count("MAX_STREAMS") ?? 500;
+  const maxStreamsPerClient = read.count("MAX_STREAMS_PER_CLIENT");
+  const trustForwardedFor = read.choice("TRUST_FORWARDED_FOR", ["true", "false"], "false") === "true";
+  if (trustForwardedFor && maxStreamsPerClient === undefined) read.errors.push("TRUST_FORWARDED_FOR needs MAX_STREAMS_PER_CLIENT, the only limit that uses it");
+  return { maxStreams, maxStreamsPerClient, trustForwardedFor };
 }
 
-function loadAuth(env: NodeJS.ProcessEnv, now: Date, errors: string[], value: (name: string) => string): BeszelAuth {
-  const token = env.BESZEL_TOKEN?.trim();
-  if (!token) return { kind: "password", email: value("BESZEL_EMAIL"), password: value("BESZEL_PASSWORD") };
+/** An http: or https: URL without credentials, which logs would otherwise show. */
+function isHubUrl(address: string): boolean {
+  const url = URL.parse(address);
+  return url !== null && (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password;
+}
 
-  if (env.BESZEL_EMAIL?.trim() || env.BESZEL_PASSWORD?.trim()) {
-    errors.push("Set either BESZEL_TOKEN or BESZEL_EMAIL and BESZEL_PASSWORD, not both");
+function loadAuth(read: EnvReader, now: Date): BeszelAuth {
+  const token = read.optional("BESZEL_TOKEN");
+  if (!token) return { kind: "password", email: read.required("BESZEL_EMAIL"), password: read.required("BESZEL_PASSWORD") };
+
+  if (read.optional("BESZEL_EMAIL") || read.optional("BESZEL_PASSWORD")) {
+    read.errors.push("Set either BESZEL_TOKEN or BESZEL_EMAIL and BESZEL_PASSWORD, not both");
   }
   const expires = tokenExpiry(token);
-  if (!expires) errors.push("BESZEL_TOKEN is not a PocketBase auth token (JWT with an exp claim)");
-  else if (expires <= now) errors.push(`BESZEL_TOKEN expired on ${expires.toISOString()}`);
+  if (!expires) read.errors.push("BESZEL_TOKEN is not a PocketBase auth token (JWT with an exp claim)");
+  else if (expires <= now) read.errors.push(`BESZEL_TOKEN expired on ${expires.toISOString()}`);
   return { kind: "token", token, expires: expires ?? now };
 }
 
