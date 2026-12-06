@@ -2,7 +2,7 @@ import type { Frame, Stream } from "@beszel-river/shared";
 import type { SystemInfo, SystemRecord, SystemStats, SystemStatsRecord, SystemStatus } from "../beszel/types.js";
 import { bandOrder, bandWidths, filamentOrder, streamId } from "./anonymize.js";
 import { Baseline, computeFeatures, coreProfile, FILAMENTS, sampleFromInfo, sampleFromStats, type Sample } from "./features.js";
-import { MIXED, Mixer, type MixConfig, type SampleKind } from "./mix.js";
+import { MIXED, Mixer, type MixConfig, type SampleKind, type SampleTiming } from "./mix.js";
 
 interface Host {
   systemId: string;
@@ -58,27 +58,33 @@ export class HostTable {
    */
   upsertSystem(record: SystemRecord): boolean {
     const host = this.hosts.get(record.id);
-    const threads = record.info?.t || host?.threads || null;
-    if (!host) {
-      this.hosts.set(record.id, {
-        systemId: record.id,
-        status: record.status,
-        threads,
-        info: record.info,
-        baseline: new Baseline(),
-        mixer: new Mixer(this.mix, this.random),
-        sample: null,
-        sampledAt: null,
-        realtimeAt: null,
-        fromRealtime: false,
-      });
-      if (record.status === "paused") return false;
-      this.layout = null;
-      return true;
-    }
-    const visible = host.status !== "paused" || record.status !== "paused";
-    const changed = visible && (host.status !== record.status || host.threads !== threads);
-    if ((host.status === "paused") !== (record.status === "paused")) this.layout = null;
+    return host ? this.updateHost(host, record) : this.addHost(record);
+  }
+
+  private addHost(record: SystemRecord): boolean {
+    this.hosts.set(record.id, {
+      systemId: record.id,
+      status: record.status,
+      threads: record.info?.t || null,
+      info: record.info,
+      baseline: new Baseline(),
+      mixer: new Mixer(this.mix, this.random),
+      sample: null,
+      sampledAt: null,
+      realtimeAt: null,
+      fromRealtime: false,
+    });
+    if (record.status === "paused") return false;
+    this.layout = null;
+    return true;
+  }
+
+  private updateHost(host: Host, record: SystemRecord): boolean {
+    const threads = record.info?.t || host.threads;
+    const wasPaused = host.status === "paused";
+    const paused = record.status === "paused";
+    const changed = !(wasPaused && paused) && (host.status !== record.status || host.threads !== threads);
+    if (wasPaused !== paused) this.layout = null;
     // A stream that is drying up should not flash with pulses scattered from its last record.
     if (record.status !== "up") host.mixer.dropPulses();
     host.status = record.status;
@@ -140,14 +146,14 @@ export class HostTable {
     const host = this.hosts.get(record.system);
     if (!host) return false;
     const at = Date.parse(record.created.replace(" ", "T"));
-    if (!Number.isFinite(at) || (host.sampledAt !== null && at <= host.sampledAt)) return false;
+    if (!isNewer(at, host.sampledAt)) return false;
     const sample = sampleFromStats(record.stats);
     const dt = host.sampledAt === null ? FIRST_SAMPLE_DT : (at - host.sampledAt) / 1000;
     host.sampledAt = at;
     host.baseline.add(sample);
     if (this.realtimeLive(host, now)) return false;
     // After realtime samples, a change from 1 s values to a minute's average is not a real change.
-    this.mixSample(host, sample, dt, host.fromRealtime ? null : host.sample, kind, now);
+    this.mixSample(host, sample, host.fromRealtime ? null : host.sample, { kind, dt, now });
     return host.status !== "paused";
   }
 
@@ -161,7 +167,7 @@ export class HostTable {
     const live = this.realtimeLive(host, now);
     const dt = live ? (now - (host.realtimeAt as number)) / 1000 : FIRST_REALTIME_DT;
     host.realtimeAt = now;
-    this.mixSample(host, sampleFromStats(stats), dt, live && host.fromRealtime ? host.sample : null, "realtime", now);
+    this.mixSample(host, sampleFromStats(stats), live && host.fromRealtime ? host.sample : null, { kind: "realtime", dt, now });
     return true;
   }
 
@@ -191,7 +197,7 @@ export class HostTable {
       if (!host.sample && host.info) {
         const sample = sampleFromInfo(host.info);
         host.baseline.add(sample);
-        this.mixSample(host, sample, FIRST_SAMPLE_DT, null, "seed", timeMs);
+        this.mixSample(host, sample, null, { kind: "seed", dt: FIRST_SAMPLE_DT, now: timeMs });
       }
 
       systemIds.push(host.systemId);
@@ -234,12 +240,17 @@ export class HostTable {
     return host.realtimeAt !== null && now - host.realtimeAt < REALTIME_STALE_MS;
   }
 
-  /** `previous` is the sample that change-based features compare against, or null for none; `now` is in ms. */
-  private mixSample(host: Host, sample: Sample, dt: number, previous: Sample | null, kind: SampleKind, now: number): void {
-    host.mixer.apply(computeFeatures(sample, host.baseline, host.threads ?? 1, previous), coreProfile(sample.cores), dt, kind, now);
+  /** `previous` is the sample that change-based features compare against, or null for none. */
+  private mixSample(host: Host, sample: Sample, previous: Sample | null, timing: SampleTiming): void {
+    host.mixer.apply(computeFeatures(sample, host.baseline, host.threads ?? 1, previous), coreProfile(sample.cores), timing);
     host.sample = sample;
-    host.fromRealtime = kind === "realtime";
+    host.fromRealtime = timing.kind === "realtime";
   }
+}
+
+/** A record created at `at` (ms, NaN when unparseable) is newer than the last one, at `last`. */
+function isNewer(at: number, last: number | null): boolean {
+  return Number.isFinite(at) && (last === null || at > last);
 }
 
 function round3(value: number): number {

@@ -66,7 +66,42 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...valid, HEALTH_PORT: "8787" })).toThrow("HEALTH_PORT must differ from BIND_PORT");
   });
 
-  it("lists every problem at once", () => {
+  it("lists every problem at once, in the order the variables are read", () => {
+    const env = {
+      BESZEL_URL: "ftp://hub",
+      SOURCE: "carrier-pigeon",
+      BIND_PORT: " 99999 ",
+      HEALTH_PORT: "health",
+      MAX_STREAMS: "0",
+      MAX_STREAMS_PER_CLIENT: "many",
+      TRUST_FORWARDED_FOR: "yes",
+      STREAM_SALT: "short",
+      BESZEL_TOKEN: "not-a-jwt",
+      BESZEL_EMAIL: "bridge@example.com",
+    };
+    expect(() => loadConfig(env)).toThrow(
+      [
+        "Invalid configuration:",
+        "BESZEL_URL must be an http: or https: URL without embedded credentials",
+        'SOURCE must be "systems" or "realtime", got "carrier-pigeon"',
+        // Quoted trimmed, like every other number.
+        'BIND_PORT must be 1-65535, got "99999"',
+        'HEALTH_PORT must be 1-65535, got "health"',
+        'MAX_STREAMS must be a whole number of at least 1, got "0"',
+        'MAX_STREAMS_PER_CLIENT must be a whole number of at least 1, got "many"',
+        'TRUST_FORWARDED_FOR must be "true" or "false", got "yes"',
+        "STREAM_SALT must be at least 16 characters",
+        "Set either BESZEL_TOKEN or BESZEL_EMAIL and BESZEL_PASSWORD, not both",
+        "BESZEL_TOKEN is not a PocketBase auth token (JWT with an exp claim)",
+      ].join("\n  "),
+    );
+  });
+
+  it("treats blank choices as unset", () => {
+    expect(loadConfig({ ...valid, SOURCE: " ", TRUST_FORWARDED_FOR: "" })).toMatchObject({ source: "systems", trustForwardedFor: false });
+  });
+
+  it("lists missing values at once", () => {
     expect(() => loadConfig({ BIND_PORT: "99999", STREAM_SALT: "short" })).toThrow(
       /BIND_PORT must be 1-65535[\s\S]*STREAM_SALT must be at least 16[\s\S]*BESZEL_EMAIL is required[\s\S]*BESZEL_PASSWORD is required/,
     );
