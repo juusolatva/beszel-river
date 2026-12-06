@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Frame, FrameEvent } from "@beszel-river/shared";
 import { sendHealth } from "./health.js";
-import { closer, listen, requestPath } from "./http.js";
+import { clientKey, closer, listen, requestPath } from "./http.js";
+import { log } from "./log.js";
 import { SECURITY_HEADERS, sendStatic, type StaticFiles } from "./static.js";
 
 const PING = ": ping\n\n";
@@ -17,7 +18,12 @@ export interface StreamServerOptions {
   files?: StaticFiles;
   /** Comment line interval that keeps proxies from closing quiet streams, ms. */
   pingMs?: number;
+  /** Concurrent streams in total (default 500); beyond it, 503. */
   maxClients?: number;
+  /** Concurrent streams per client (an IPv4 address or IPv6 /64, see `clientKey`); beyond it, 429. Unset: no such limit. */
+  maxClientsPerAddress?: number;
+  /** Count clients by the proxy's `X-Forwarded-For` instead of the connection's address. */
+  trustForwardedFor?: boolean;
   /** Maximum queued output per response, bytes (default 256 KiB). */
   maxBufferedBytes?: number;
   /** Longest wait for a blocked response to drain, ms (default 10 s). */
@@ -28,6 +34,8 @@ export interface StreamServerOptions {
 
 interface Client {
   response: ServerResponse;
+  /** Key in `perAddress`, when there is a per-client limit. */
+  address: string | undefined;
   blocked: NodeJS.Timeout | undefined;
   /** A full-state update was skipped while blocked; send the latest broadcast after drain. */
   pending: boolean;
@@ -40,6 +48,8 @@ function event(name: FrameEvent, frame: Frame): string {
 /** `GET /stream` (Server-Sent Events), optionally `GET /healthz` and the page's files. */
 export class StreamServer {
   private readonly clients = new Set<Client>();
+  private readonly perAddress = new Map<string, number>();
+  private warnedFallback = false;
   private readonly server: Server;
   private readonly closeServer: () => Promise<void>;
   private pingTimer: NodeJS.Timeout | undefined;
@@ -82,6 +92,11 @@ export class StreamServer {
   private remove(client: Client): void {
     if (!this.clients.delete(client)) return;
     clearTimeout(client.blocked);
+    if (client.address !== undefined) {
+      const count = (this.perAddress.get(client.address) ?? 1) - 1;
+      if (count > 0) this.perAddress.set(client.address, count);
+      else this.perAddress.delete(client.address);
+    }
     this.options.onClients?.(this.clients.size);
   }
 
@@ -124,29 +139,51 @@ export class StreamServer {
     } else if (this.clients.size >= (this.options.maxClients ?? 500)) {
       response.writeHead(503, { ...headers, "Retry-After": "30" }).end();
     } else {
-      response.writeHead(200, {
-        ...headers,
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        // Tells nginx not to buffer this response, in case the proxy config forgets.
-        "X-Accel-Buffering": "no",
-        "X-Content-Type-Options": "nosniff",
-      });
-      const client: Client = { response, blocked: undefined, pending: false };
-      this.clients.add(client);
-      response.on("close", () => this.remove(client));
-      response.on("drain", () => {
-        if (!client.blocked || !this.clients.has(client)) return;
-        clearTimeout(client.blocked);
-        client.blocked = undefined;
-        if (client.pending) {
-          client.pending = false;
-          this.write(client, this.latestUpdate, true, this.latestUpdateBytes);
-        }
-      });
-      this.options.onClients?.(this.clients.size);
-      this.write(client, `retry: 5000\n\n${event("snapshot", this.options.snapshot())}`);
+      const address = this.address(request);
+      if (address !== undefined && (this.perAddress.get(address) ?? 0) >= (this.options.maxClientsPerAddress ?? Infinity)) {
+        response.writeHead(429, { ...headers, "Retry-After": "30" }).end();
+      } else {
+        this.open(response, headers, address);
+      }
     }
+  }
+
+  /** The per-client key for a stream request, or undefined without a per-client limit. */
+  private address(request: IncomingMessage): string | undefined {
+    if (this.options.maxClientsPerAddress === undefined) return undefined;
+    const { key, fallback } = clientKey(request, this.options.trustForwardedFor ?? false);
+    if (fallback && !this.warnedFallback) {
+      // Behind a proxy every such request shares the proxy's address, so they share one limit.
+      this.warnedFallback = true;
+      log("warn", "TRUST_FORWARDED_FOR is set, but a stream request had no usable X-Forwarded-For; counting such requests by their connection's address");
+    }
+    return key;
+  }
+
+  private open(response: ServerResponse, headers: typeof SECURITY_HEADERS | undefined, address: string | undefined): void {
+    response.writeHead(200, {
+      ...headers,
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      // Tells nginx not to buffer this response, in case the proxy config forgets.
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const client: Client = { response, address, blocked: undefined, pending: false };
+    this.clients.add(client);
+    if (address !== undefined) this.perAddress.set(address, (this.perAddress.get(address) ?? 0) + 1);
+    response.on("close", () => this.remove(client));
+    response.on("drain", () => {
+      if (!client.blocked || !this.clients.has(client)) return;
+      clearTimeout(client.blocked);
+      client.blocked = undefined;
+      if (client.pending) {
+        client.pending = false;
+        this.write(client, this.latestUpdate, true, this.latestUpdateBytes);
+      }
+    });
+    this.options.onClients?.(this.clients.size);
+    this.write(client, `retry: 5000\n\n${event("snapshot", this.options.snapshot())}`);
   }
 }

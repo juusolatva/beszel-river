@@ -1,5 +1,44 @@
-import type { AddressInfo, Socket } from "node:net";
+import { isIPv4, isIPv6, type AddressInfo, type Socket } from "node:net";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+
+/**
+ * The key a per-client limit counts `address` under, like the nginx configs' `river_client_key`: an IPv4
+ * address in full (also when IPv4-mapped), an IPv6 address by its /64, so rotating through one prefix
+ * does not multiply the limit. Null when `address` is not an IP address.
+ */
+export function addressKey(address: string): string | null {
+  const bare = address.split("%", 1)[0];
+  if (isIPv4(bare)) return bare;
+  if (!isIPv6(bare)) return null;
+  const lower = bare.toLowerCase();
+  if (lower.startsWith("::ffff:") && isIPv4(lower.slice(7))) return lower.slice(7);
+  const [head, tail] = lower.split("::");
+  const groups = (part: string | undefined): string[] => (part ? part.split(":") : []);
+  const left = groups(head);
+  const right = groups(tail);
+  // A trailing dotted quad fills the last two groups.
+  const rightWords = right.length + (right.at(-1)?.includes(".") ? 1 : 0);
+  const words = tail === undefined ? left : [...left, ...Array<string>(8 - left.length - rightWords).fill("0"), ...right];
+  return `${words.slice(0, 4).map((word) => Number.parseInt(word, 16).toString(16)).join(":")}::/64`;
+}
+
+/**
+ * The client a stream request counts against. With `trustForwardedFor`, the last `X-Forwarded-For`
+ * entry: the address the proxy in front saw, which it appends (nginx) or writes alone (Caddy, which
+ * drops values sent by untrusted clients). When that header is missing or its last entry is not an IP
+ * address, the connection's address is used and `fallback` is set, so the caller can warn.
+ */
+export function clientKey(request: IncomingMessage, trustForwardedFor: boolean): { key: string; fallback: boolean } {
+  if (trustForwardedFor) {
+    // Node joins repeated X-Forwarded-For headers with ", "; its types allow an array too.
+    const header = request.headers["x-forwarded-for"];
+    const last = (Array.isArray(header) ? header.join(",") : header)?.split(",").pop()?.trim();
+    const key = last === undefined ? null : addressKey(last);
+    if (key !== null) return { key, fallback: false };
+  }
+  const remote = request.socket.remoteAddress ?? "";
+  return { key: addressKey(remote) ?? remote, fallback: trustForwardedFor };
+}
 
 /**
  * The request-target's path before `?`, exactly as sent. Not a URL parser's: a parser throws on some

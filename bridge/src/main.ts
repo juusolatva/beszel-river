@@ -44,6 +44,8 @@ const server = new StreamServer({
   snapshot: () => hosts.frame(new Date()),
   ...(config.healthPort === undefined ? { healthy } : {}),
   ...(files ? { files } : {}),
+  maxClients: config.maxStreams,
+  ...(config.maxStreamsPerClient === undefined ? {} : { maxClientsPerAddress: config.maxStreamsPerClient, trustForwardedFor: config.trustForwardedFor }),
   onClients: viewersChanged,
 });
 // Loopback only, whatever BIND_HOST is: the image's HEALTHCHECK runs inside the container.

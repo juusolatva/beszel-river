@@ -1,8 +1,11 @@
 import { request, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Frame } from "@beszel-river/shared";
+import { log } from "../src/log.js";
 import { StreamServer, type StreamServerOptions } from "../src/server.js";
 import { preconnect, within } from "./sockets.js";
+
+vi.mock("../src/log.js", () => ({ log: vi.fn() }));
 
 const frame = (t: number): Frame => ({ v: 1, t, streams: [] });
 
@@ -108,6 +111,55 @@ describe("StreamServer", () => {
     const first = await fetch(`${base}/stream`);
     expect((await fetch(`${base}/stream`)).status).toBe(503);
     await first.body!.cancel();
+  });
+
+  it("has no per-client limit unless one is set", async () => {
+    const base = await start();
+    const streams = await Promise.all(Array.from({ length: 10 }, () => fetch(`${base}/stream`)));
+    expect(streams.map((response) => response.status)).toEqual(Array(10).fill(200));
+    await Promise.all(streams.map((response) => response.body!.cancel()));
+  });
+
+  it("caps concurrent clients per address with 429, and frees a slot when a stream closes", async () => {
+    const base = await start(true, undefined, undefined, { maxClientsPerAddress: 2 });
+    const first = await fetch(`${base}/stream`);
+    const second = await fetch(`${base}/stream`);
+    const refused = await fetch(`${base}/stream`);
+    expect([first.status, second.status, refused.status]).toEqual([200, 200, 429]);
+    expect(refused.headers.get("retry-after")).toBe("30");
+    // Not trusted: the header cannot make a new client.
+    expect((await fetch(`${base}/stream`, { headers: { "X-Forwarded-For": "192.0.2.1" } })).status).toBe(429);
+    await first.body!.cancel();
+    await vi.waitFor(() => expect(server!.clientCount).toBe(1), { interval: 5 });
+    const third = await fetch(`${base}/stream`);
+    expect(third.status).toBe(200);
+    await Promise.all([second.body!.cancel(), third.body!.cancel()]);
+  });
+
+  it("checks the total cap before the per-client one", async () => {
+    const base = await start(true, 1, undefined, { maxClientsPerAddress: 1 });
+    const first = await fetch(`${base}/stream`);
+    expect((await fetch(`${base}/stream`)).status).toBe(503);
+    await first.body!.cancel();
+  });
+
+  it("counts clients by X-Forwarded-For when trusted, and warns once about requests without it", async () => {
+    const base = await start(true, undefined, undefined, { maxClientsPerAddress: 1, trustForwardedFor: true });
+    const as = (address?: string) => fetch(`${base}/stream`, address ? { headers: { "X-Forwarded-For": address } } : {});
+    const a = await as("192.0.2.1");
+    const b = await as("2001:db8:1:2::1");
+    expect([a.status, b.status]).toEqual([200, 200]);
+    // Same IPv4 address; same IPv6 /64; a spoofed first entry before the proxy's own.
+    expect((await as("192.0.2.1")).status).toBe(429);
+    expect((await as("2001:db8:1:2::ffff")).status).toBe(429);
+    expect((await as("192.0.2.99, 192.0.2.1")).status).toBe(429);
+    expect(log).not.toHaveBeenCalled();
+    const direct = await as();
+    expect(direct.status).toBe(200);
+    expect((await as("not an address")).status).toBe(429);
+    expect(log).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith("warn", expect.stringContaining("no usable X-Forwarded-For"));
+    await Promise.all([a, b, direct].map((response) => response.body!.cancel()));
   });
 
   it.each(["snapshot", "update", "ping"])("evicts a %s that never drains and releases its client slot once", async (kind) => {

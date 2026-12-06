@@ -23,7 +23,33 @@ describe("loadConfig", () => {
       mixFile: "mix.json",
       staticDir: undefined,
       healthPort: undefined,
+      maxStreams: 500,
+      maxStreamsPerClient: undefined,
+      trustForwardedFor: false,
     });
+  });
+
+  it("reads the stream limits", () => {
+    expect(loadConfig({ ...valid, MAX_STREAMS: " 2000 ", MAX_STREAMS_PER_CLIENT: "8", TRUST_FORWARDED_FOR: "true" })).toMatchObject({
+      maxStreams: 2000,
+      maxStreamsPerClient: 8,
+      trustForwardedFor: true,
+    });
+    expect(loadConfig({ ...valid, MAX_STREAMS: "", MAX_STREAMS_PER_CLIENT: " ", TRUST_FORWARDED_FOR: "false" })).toMatchObject({
+      maxStreams: 500,
+      maxStreamsPerClient: undefined,
+      trustForwardedFor: false,
+    });
+  });
+
+  it.each(["0", "-1", "8.5", "many", "1e999"])("rejects stream limits of %s", (value) => {
+    expect(() => loadConfig({ ...valid, MAX_STREAMS: value })).toThrow(`MAX_STREAMS must be a whole number of at least 1, got "${value}"`);
+    expect(() => loadConfig({ ...valid, MAX_STREAMS_PER_CLIENT: value })).toThrow(`MAX_STREAMS_PER_CLIENT must be a whole number of at least 1, got "${value}"`);
+  });
+
+  it("accepts TRUST_FORWARDED_FOR only as true or false, and true only with a per-client limit", () => {
+    expect(() => loadConfig({ ...valid, MAX_STREAMS_PER_CLIENT: "8", TRUST_FORWARDED_FOR: "yes" })).toThrow('TRUST_FORWARDED_FOR must be "true" or "false", got "yes"');
+    expect(() => loadConfig({ ...valid, TRUST_FORWARDED_FOR: "true" })).toThrow("TRUST_FORWARDED_FOR needs MAX_STREAMS_PER_CLIENT");
   });
 
   it("reads STATIC_DIR and HEALTH_PORT, treating blank values as unset", () => {

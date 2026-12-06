@@ -39,6 +39,9 @@ async function interceptStartup(mixFile: string, staticDir?: string) {
     mixFile,
     staticDir,
     healthPort: undefined,
+    maxStreams: 500,
+    maxStreamsPerClient: undefined,
+    trustForwardedFor: false,
   });
   // Stop valid startup before sockets, timers, signal handlers or hub requests.
   const listen = vi.spyOn(StreamServer.prototype, "listen").mockRejectedValue(reachedListener);
