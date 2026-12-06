@@ -90,7 +90,10 @@ class EnvReader {
   choice<T extends string>(name: string, choices: readonly T[], fallback: T): T {
     const value = this.optional(name) ?? fallback;
     const chosen = choices.find((choice) => choice === value);
-    if (chosen === undefined) this.errors.push(`${name} must be ${choices.map((choice) => `"${choice}"`).join(" or ")}, got "${value}"`);
+    if (chosen === undefined) {
+      const expected = choices.map((choice) => JSON.stringify(choice)).join(" or ");
+      this.errors.push(`${name} must be ${expected}, got "${value}"`);
+    }
     return chosen ?? fallback;
   }
 
