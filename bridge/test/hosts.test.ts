@@ -117,6 +117,20 @@ describe("HostTable", () => {
     expect(table.frame(now).streams).toHaveLength(0);
   });
 
+  it("keeps a host's thread count and info when an update has none", () => {
+    const table = new HostTable(salt, mix);
+    expect(table.upsertSystem(system("a", "up", { t: 4, cpu: 100, mp: 0 }))).toBe(true);
+    // No info, or Beszel's zero-filled count: the known count stands, so nothing visible changed.
+    expect(table.upsertSystem(system("a", "up", null))).toBe(false);
+    expect(table.upsertSystem(system("a", "up", { t: 0, cpu: 100, mp: 0 }))).toBe(false);
+    expect(table.upsertSystem(system("a", "up", { t: 8, cpu: 100, mp: 0 }))).toBe(true);
+    // The info summary kept from before still seeds the stream until the first stats record.
+    const kept = new HostTable(salt, mix);
+    kept.upsertSystem(system("b", "up", { t: 4, cpu: 100, mp: 0 }));
+    kept.upsertSystem(system("b", "up", null));
+    expect(kept.frame(now).streams[0]?.flow).toBe(0.7);
+  });
+
   it("does not report changes confined to paused hosts, which would time hidden inventory changes", () => {
     const table = new HostTable(salt, mix);
     // Adding, editing and removing a paused host leaves the frame alone, even with no visible hosts.
@@ -140,6 +154,9 @@ describe("HostTable", () => {
     expect(table.addHistory(stats("a", "2026-10-22 11:58:00.000Z", 100))).toBe(true);
     expect(table.frame(now).streams[0]?.flow).toBe(0.7);
     expect(table.addHistory(stats("a", "2026-10-22 11:57:00.000Z", 0))).toBe(false);
+    // A second record for the same minute, or one whose time does not parse, is ignored too.
+    expect(table.addHistory(stats("a", "2026-10-22 11:58:00.000Z", 0))).toBe(false);
+    expect(table.addHistory(stats("a", "not a date", 0))).toBe(false);
     expect(table.addStats(stats("unknown", "2026-10-22 11:59:00.000Z", 0))).toBe(false);
     expect(table.addHistory(stats("a", "2026-10-22 11:59:00.000Z", 0))).toBe(true);
     // CPU dropped to 0, so flow decays from 0.7 over the 60 s gap with the template's time constant.
