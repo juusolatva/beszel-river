@@ -16,6 +16,10 @@ animation-frame callback (its timestamp and the time spent in it, which includes
 rendering submission and budget) and every limit change of the page's `ParticleBudget`, which it patches
 through the module instance Vite dev serves, so the page's code is unchanged. Missed display periods are counted
 as in the GPU benchmark: an interval spanning n periods missed n − 1; intervals above 0.25 s count as pauses.
+The runs used the tool's first version (`9da772f`). Review fixes since then change how it launches browsers
+and handles failures, and its hook now reuses one wrapper per callback instead of allocating a closure per frame
+and also loads `gpu-backend.ts` on the CPU path to tell the paths apart; the summaries of these runs are
+unchanged under the current `--summarize`.
 
 - **Page:** `http://localhost:5173/?demo&seed=7` (CPU path) and the same with `&gpu` (GPU path), under
   `npm run dev:frontend`. Demo frames (4 streams, one frame a second), since this laptop has no bridge
