@@ -39,55 +39,65 @@ const HOOK_CHECK_MS = 5000;
 const STALL_MS = 10000;
 /** Longest wait for one protocol reply; a browser that stops answering fails the run instead of hanging it, ms. */
 const REQUEST_TIMEOUT_MS = 60000;
+/** Longest wait for a launched browser to report its debugging port, ms. */
+const LAUNCH_TIMEOUT_MS = 30000;
 const round = (value) => (value === null ? null : Math.round(value * 1000) / 1000);
 const quantile = (sorted, q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
+const seconds1 = (ms) => Math.round(ms / 100) / 10;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Median, p95 and p99 of `values`, which it sorts in place. */
+function distribution(values) {
+  values.sort((a, b) => a - b);
+  return { median: round(quantile(values, 0.5)), p95: round(quantile(values, 0.95)), p99: round(quantile(values, 0.99)) };
+}
 
 /** Callback work, frame intervals and missed display periods for the callbacks from `fromMs` on. */
 function windowFrom(raw, fromMs, hz) {
-  const work = [];
-  const intervals = [];
-  let missed = 0;
-  let pauses = 0;
-  for (let i = 0; i < raw.ts.length; i++) {
-    if (raw.ts[i] < fromMs) continue;
-    work.push(raw.work[i]);
-    if (i === 0 || raw.ts[i - 1] < fromMs) continue;
-    const interval = raw.ts[i] - raw.ts[i - 1];
-    if (interval > PAUSE_MS) pauses++;
-    else {
-      intervals.push(interval);
-      // As in the GPU benchmark: each interval spanning n display periods missed n − 1 of them.
-      missed += Math.max(0, Math.round((interval / 1000) * hz) - 1);
-    }
-  }
-  work.sort((a, b) => a - b);
-  intervals.sort((a, b) => a - b);
+  // Timestamps only grow, so the window is a tail of the arrays.
+  const start = raw.ts.findIndex((t) => t >= fromMs);
+  const ts = start < 0 ? [] : raw.ts.slice(start);
+  const work = start < 0 ? [] : raw.work.slice(start);
+  const gaps = ts.slice(1).map((t, i) => t - ts[i]);
+  const intervals = gaps.filter((gap) => gap <= PAUSE_MS);
   return {
     callbacks: work.length,
-    workMs: { median: round(quantile(work, 0.5)), p95: round(quantile(work, 0.95)), p99: round(quantile(work, 0.99)), max: round(work.at(-1) ?? null) },
-    intervalMs: { median: round(quantile(intervals, 0.5)), p95: round(quantile(intervals, 0.95)), p99: round(quantile(intervals, 0.99)) },
-    missedPeriods: missed,
-    pauses,
+    workMs: { ...distribution(work), max: round(work.at(-1) ?? null) },
+    intervalMs: distribution(intervals),
+    // As in the GPU benchmark: each interval spanning n display periods missed n − 1 of them.
+    missedPeriods: intervals.reduce((sum, gap) => sum + Math.max(0, Math.round((gap / 1000) * hz) - 1), 0),
+    pauses: gaps.length - intervals.length,
   };
+}
+
+/** Which simulation the page ran, and whether the budget's live counts are real counts there. */
+function backendOf(run) {
+  const params = new URL(run.meta.url).searchParams;
+  const fallback = run.raw.warns.some(([, message]) => message.includes("GPU simulation unavailable"));
+  // Runs recorded before the hook watched GpuBudgetLive (2026-12-08) carry no `gpu`; their URL decides.
+  const gpu = run.raw.gpu ?? (params.has("gpu") && !fallback);
+  const name = fallback ? "CPU (GPU setup failed)" : "CPU";
+  // Without ?debug the GPU path reads its live count back only after a drop, and the budget sees the limit.
+  return { backend: gpu ? "GPU" : name, counted: !gpu || params.has("debug") };
+}
+
+/** The limit the budget ended with and when it got there; without changes, its first limit from the start. */
+function settledOf(raw, first) {
+  const last = raw.limits.at(-1);
+  if (last) return { settledLimit: last[1], settledAfterS: seconds1(last[0] - first) };
+  const initial = raw.initialLimit ?? null;
+  return { settledLimit: initial, settledAfterS: initial === null ? null : 0 };
 }
 
 function summarize(run) {
   const { raw } = run;
   const first = raw.ts[0] ?? 0;
-  const last = raw.limits.at(-1);
-  const params = new URL(run.meta.url).searchParams;
-  const fallback = raw.warns.some(([, message]) => message.includes("GPU simulation unavailable"));
-  // Runs recorded before the hook watched GpuBudgetLive (2026-12-08) carry no `gpu`; their URL decides.
-  const gpu = raw.gpu ?? (params.has("gpu") && !fallback);
-  const backend = gpu ? "GPU" : fallback ? "CPU (GPU setup failed)" : "CPU";
-  // Without ?debug the GPU path reads its live count back only after a drop, and the budget sees the limit.
-  const counted = !gpu || params.has("debug");
-  const initial = raw.initialLimit ?? null;
+  const { backend, counted } = backendOf(run);
   return {
     ...run.meta,
     backend,
-    complete: raw.stoppedAtS === undefined || raw.stoppedAtS === null,
-    lastCallbackS: raw.ts.length ? Math.round((raw.ts.at(-1) - first) / 100) / 10 : null,
+    complete: raw.stoppedAtS == null,
+    lastCallbackS: raw.ts.length ? seconds1(raw.ts.at(-1) - first) : null,
     hooked: raw.hooked,
     hookError: raw.hookError,
     warns: raw.warns.map(([, message]) => message),
@@ -96,10 +106,8 @@ function summarize(run) {
     canvas: raw.canvas,
     renderer: raw.renderer,
     userAgent: raw.userAgent,
-    limitChanges: raw.limits.map(([t, limit, live]) => ({ atS: Math.round((t - first) / 100) / 10, limit, live: counted ? live : null })),
-    // Without changes the budget kept its first limit from the start.
-    settledLimit: last ? last[1] : initial,
-    settledAfterS: last ? Math.round((last[0] - first) / 100) / 10 : initial === null ? null : 0,
+    limitChanges: raw.limits.map(([t, limit, live]) => ({ atS: seconds1(t - first), limit, live: counted ? live : null })),
+    ...settledOf(raw, first),
     lastLive: counted ? raw.lastLive : null,
     overflow: raw.overflow ?? 0,
     whole: windowFrom(raw, first, run.meta.hz),
@@ -116,23 +124,19 @@ if (options.summarize) {
 const { browser, url, out } = options;
 const seconds = Number(options.seconds);
 const hz = Number(options.hz);
-const usage = "Usage: node page-run.mjs --browser chrome|firefox|swiftshader --url <page> --out <new file.json> [--seconds 600] [--size WxH] [--hz 60] [--memory-max 3G]";
-const problem = !["chrome", "firefox", "swiftshader"].includes(browser) || !url || !out
-  ? usage
-  : !Number.isFinite(seconds) || seconds * 1000 <= HOOK_CHECK_MS
-    ? `--seconds must be a number above ${HOOK_CHECK_MS / 1000}`
-    : !Number.isFinite(hz) || hz <= 0
-      ? "--hz must be a positive number"
-      : !/^\d+x\d+$/.test(options.size)
-        ? "--size must be WxH, such as 1280x800"
-        : existsSync(out)
-          ? `${out} exists; choose a new file rather than replace an earlier run`
-          : null;
+const USAGE = "Usage: node page-run.mjs --browser chrome|firefox|swiftshader --url <page> --out <new file.json> [--seconds 600] [--size WxH] [--hz 60] [--memory-max 3G]";
+const CHECKS = [
+  [() => !["chrome", "firefox", "swiftshader"].includes(browser) || !url || !out, USAGE],
+  [() => !(seconds * 1000 > HOOK_CHECK_MS), `--seconds must be a number above ${HOOK_CHECK_MS / 1000}`],
+  [() => !(hz > 0 && Number.isFinite(hz)), "--hz must be a positive number"],
+  [() => !/^\d+x\d+$/.test(options.size), "--size must be WxH, such as 1280x800"],
+  [() => existsSync(out), `${out} exists; choose a new file rather than replace an earlier run`],
+];
+const problem = CHECKS.find(([failed]) => failed());
 if (problem) {
-  console.error(problem);
+  console.error(problem[1]);
   process.exit(2);
 }
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function connect(address) {
   return new Promise((resolve, reject) => {
@@ -151,34 +155,28 @@ function client(ws) {
   const pending = new Map();
   const settle = (id) => {
     const request = pending.get(id);
-    if (!request) return undefined;
     pending.delete(id);
-    clearTimeout(request.timer);
+    if (request) clearTimeout(request.timer);
     return request;
   };
+  const failAll = (reason) => [...pending.keys()].forEach((id) => settle(id).reject(new Error(reason)));
   ws.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     const request = settle(message.id);
-    if (!request) return;
-    if (message.error || message.type === "error") request.reject(new Error(`${request.method}: ${JSON.stringify(message.error)} ${message.message ?? ""}`));
-    else request.resolve(message.result);
+    const failed = message.error || message.type === "error";
+    if (failed) request?.reject(new Error(`${request.method}: ${JSON.stringify(message.error)} ${message.message ?? ""}`));
+    else request?.resolve(message.result);
   });
-  const failAll = (reason) => {
-    for (const id of [...pending.keys()]) settle(id).reject(new Error(reason));
-  };
   ws.addEventListener("close", () => failAll("the browser closed the debugging connection"));
   ws.addEventListener("error", () => failAll("the debugging connection failed"));
   return (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = ++next;
       const timer = setTimeout(() => settle(id)?.reject(new Error(`${method}: no reply in ${REQUEST_TIMEOUT_MS / 1000} s`)), REQUEST_TIMEOUT_MS);
+      // A request left pending by a failed run must not keep the process alive.
+      timer.unref();
       pending.set(id, { method, resolve, reject, timer });
-      try {
-        ws.send(JSON.stringify({ id, method, params }));
-      } catch (error) {
-        settle(id);
-        reject(error);
-      }
+      ws.send(JSON.stringify({ id, method, params }));
     });
 }
 
@@ -190,44 +188,34 @@ function value(result) {
 
 const STATE = `JSON.stringify({ present: !!window.__pageRun, hooked: !!window.__pageRun?.hooked, updates: window.__pageRun?.updates ?? 0, callbacks: (window.__pageRun?.n ?? 0) + (window.__pageRun?.overflow ?? 0), error: window.__pageRun?.hookError ?? null })`;
 
-/**
- * Waits out the run, checking the page every few seconds with a small evaluation. Stops at once if the hook
- * is missing, so a bad setup does not cost the whole run, and early if the page stops calling back,
- * returning the seconds into the run when that was noticed (null when it ran throughout); such a run is saved
- * but marked incomplete.
- */
-async function waitRun(evaluate) {
-  const start = Date.now();
-  await sleep(HOOK_CHECK_MS);
-  let state = JSON.parse(await evaluate(STATE));
+/** Stops the run at once if the hook is missing, so a bad setup does not cost the whole run. */
+function assertHooked(state) {
   if (!state.present) throw new Error("the hook did not run: is the URL the river page served by npm run dev:frontend?");
   if (!state.hooked) throw new Error(`the budget hook did not install: ${state.error ?? "import of /src/sim/budget.ts still pending"}`);
   if (!state.updates) throw new Error("the page's budget has not run: is the URL the river page itself?");
-  let callbacks = state.callbacks;
-  let lastProgress = Date.now();
-  while (Date.now() - start < seconds * 1000) {
-    await sleep(Math.min(STALL_MS / 2, seconds * 1000 - (Date.now() - start)));
-    state = JSON.parse(await evaluate(STATE));
-    if (state.callbacks > callbacks) {
-      callbacks = state.callbacks;
-      lastProgress = Date.now();
-    } else if (Date.now() - lastProgress >= STALL_MS) return Math.round((lastProgress - start) / 100) / 10;
-  }
-  return null;
 }
 
-/** Reads the port the browser picked for itself from its fresh profile, so concurrent runs cannot meet. */
-async function portFile(path, parse) {
-  for (let i = 0; i < 120; i++) {
-    try {
-      const port = parse(readFileSync(path, "utf8"));
-      if (port) return port;
-    } catch {
-      // Not written yet.
-    }
-    await sleep(250);
+/**
+ * Waits out the run, checking the page every few seconds with a small evaluation. Returns the seconds into
+ * the run when the page was seen to have stopped calling back, or null when it ran throughout; such a run is
+ * saved but marked incomplete.
+ */
+async function waitRun(evaluate) {
+  const start = Date.now();
+  const end = start + seconds * 1000;
+  await sleep(HOOK_CHECK_MS);
+  let state = JSON.parse(await evaluate(STATE));
+  assertHooked(state);
+  let lastProgress = Date.now();
+  let callbacks = state.callbacks;
+  while (Date.now() < end) {
+    await sleep(Math.min(STALL_MS / 2, end - Date.now()));
+    state = JSON.parse(await evaluate(STATE));
+    if (state.callbacks > callbacks) lastProgress = Date.now();
+    else if (Date.now() - lastProgress >= STALL_MS) return seconds1(lastProgress - start);
+    callbacks = state.callbacks;
   }
-  throw new Error(`the browser did not report its debugging port in ${path}`);
+  return null;
 }
 
 const COLLECT = `JSON.stringify((() => {
@@ -251,9 +239,34 @@ const COLLECT = `JSON.stringify((() => {
   };
 })())`;
 
+/** Starts the browser with its stderr piped, where it reports the debugging port it picked (port 0). */
 function launch(command, args) {
-  const capped = options["memory-max"] ? ["systemd-run", ["--user", "--scope", "-q", "-p", `MemoryMax=${options["memory-max"]}`, "-p", "MemorySwapMax=0", command, ...args]] : [command, args];
-  return spawn(capped[0], capped[1], { stdio: "ignore" });
+  const memoryMax = options["memory-max"];
+  const [file, argv] = memoryMax ? ["systemd-run", ["--user", "--scope", "-q", "-p", `MemoryMax=${memoryMax}`, "-p", "MemorySwapMax=0", command, ...args]] : [command, args];
+  return spawn(file, argv, { stdio: ["ignore", "ignore", "pipe"] });
+}
+
+/**
+ * The debugging port the browser reports on stderr once it listens. Each run's browser picks a free port
+ * itself, so concurrent runs cannot attach to each other's browser.
+ */
+function listeningPort(child, pattern) {
+  return new Promise((resolve, reject) => {
+    let text = "";
+    const timer = setTimeout(() => reject(new Error("the browser did not report a debugging port")), LAUNCH_TIMEOUT_MS);
+    child.once("exit", () => reject(new Error("the browser exited before it reported a debugging port")));
+    child.stderr.setEncoding("utf8");
+    const read = (chunk) => {
+      text += chunk;
+      const match = pattern.exec(text);
+      if (!match) return;
+      clearTimeout(timer);
+      // Keep draining stderr so the browser never blocks on a full pipe.
+      child.stderr.off("data", read).resume();
+      resolve(Number(match[1]));
+    };
+    child.stderr.on("data", read);
+  });
 }
 
 const FIREFOX_PREFS = [
@@ -268,30 +281,32 @@ const FIREFOX_PREFS = [
   ["app.update.auto", false],
 ];
 
+/** A BiDi session; the endpoint can accept a connection before it accepts a session, so retry both together. */
+function bidiSession(port) {
+  return retry(async () => {
+    const ws = await connect(`ws://127.0.0.1:${port}/session`);
+    const call = client(ws);
+    try {
+      await call("session.new", { capabilities: {} });
+    } catch (error) {
+      ws.close();
+      throw error;
+    }
+    return { ws, call };
+  });
+}
+
 async function runFirefox(profile) {
   writeFileSync(join(profile, "user.js"), FIREFOX_PREFS.map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});`).join("\n"));
-  // Port 0: Firefox picks a free port and writes it to the profile.
   const child = launch("firefox", ["--no-remote", "--profile", profile, "--remote-debugging-port", "0", "--kiosk", "about:blank"]);
-  let ws;
+  let session;
   try {
-    const port = await portFile(join(profile, "WebDriverBiDiServer.json"), (text) => JSON.parse(text).ws_port);
-    // The BiDi endpoint can accept a connection before it accepts a session; retry both together.
-    let call;
-    ({ ws, call } = await retry(async () => {
-      const socket = await connect(`ws://127.0.0.1:${port}/session`);
-      const send = client(socket);
-      try {
-        await send("session.new", { capabilities: {} });
-      } catch (error) {
-        socket.close();
-        throw error;
-      }
-      return { ws: socket, call: send };
-    }));
+    session = await bidiSession(await listeningPort(child, /WebDriver BiDi listening on ws:\/\/127\.0\.0\.1:(\d+)/));
+    const { call } = session;
     const { contexts } = await call("browsingContext.getTree", {});
     const context = contexts[0].context;
     await call("script.addPreloadScript", { functionDeclaration: String(installPageRunHook) });
-    // "interactive", not "complete": the hook check below catches a page that never finishes loading.
+    // "interactive", not "complete": the hook check catches a page that never finishes loading.
     await call("browsingContext.navigate", { context, url, wait: "interactive" });
     const evaluate = async (expression) => value(await call("script.evaluate", { expression, target: { context }, awaitPromise: false }));
     const stoppedAtS = await waitRun(evaluate);
@@ -299,27 +314,28 @@ async function runFirefox(profile) {
     await call("browser.close", {}).catch(() => {});
     return { ...collected, stoppedAtS };
   } finally {
-    ws?.close();
+    session?.ws.close();
     child.kill();
   }
 }
 
+/** The CDP endpoint of the browser's first page. */
+function pageTarget(port) {
+  return retry(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(2000) })).json();
+    const target = targets.find((t) => t.type === "page");
+    if (!target) throw new Error("no page target yet");
+    return target.webSocketDebuggerUrl;
+  });
+}
+
 async function runChrome(profile, headless) {
-  // Port 0: Chrome picks a free port and writes it to the profile.
   const args = [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"];
-  if (headless) args.push("--headless=new", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist", `--window-size=${options.size.replace("x", ",")}`);
-  else args.push("--kiosk");
-  const child = launch("google-chrome", [...args, "about:blank"]);
+  const mode = headless ? ["--headless=new", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist", `--window-size=${options.size.replace("x", ",")}`] : ["--kiosk"];
+  const child = launch("google-chrome", [...args, ...mode, "about:blank"]);
   let ws;
   try {
-    const port = await portFile(join(profile, "DevToolsActivePort"), (text) => Number.parseInt(text.split("\n")[0], 10));
-    const page = await retry(async () => {
-      const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(2000) })).json();
-      const target = targets.find((t) => t.type === "page");
-      if (!target) throw new Error("no page target yet");
-      return target;
-    });
-    ws = await connect(page.webSocketDebuggerUrl);
+    ws = await connect(await pageTarget(await listeningPort(child, /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)));
     const call = client(ws);
     await call("Page.enable");
     await call("Page.addScriptToEvaluateOnNewDocument", { source: `(${installPageRunHook})();` });
