@@ -244,6 +244,18 @@ console.log(runGpuReplayLifecycleChecks());
 
 It throws on the first failure. `outage` checks that a single stream dries up while offline and recovers. `hiddenTab` replaces all 32 streams in the callback after a 20 s pause (one 0.1 s step) and reports how long each backend took to claim the replacements, in simulation and wall time; the GPU must wait more than 14.1 simulated seconds after the drain, so the pause cannot release live slots. `zeroSteps` requires byte-identical GPU state and unchanged CPU instances across zero-dt callbacks. `resize` replays landscape, portrait and DPR changes and requires a populated river at each size, with CPU and GPU within `max(5, 5%)`; `drawing` draws GPU state at each size and requires lit pixels. The check loses its temporary WebGL context when it finishes, so reruns do not accumulate GPU memory. Resizing and DPR changes during a timed run recreate only the trail targets; a failed target allocation fails the run (unit tests).
 
+#### Page runs
+
+The benchmark pages run the simulation in a harness. To time the river page itself, without `?debug` (which reads GPU live counts back continuously), `frontend/test/page-run.mjs` opens the page in one fresh browser, injects `test/page-run-hook.js` before the page's scripts, waits, and saves every animation-frame callback (timestamp and the time spent in it) and every limit change of the page's particle budget. The hook patches `ParticleBudget` through the module Vite dev serves, so it needs `npm run dev:frontend`, not a production build, and the page's code stays unchanged. It needs Node 24 and Google Chrome or Firefox, nothing from npm:
+
+```sh
+node frontend/test/page-run.mjs --browser chrome --url 'http://localhost:5173/?demo&seed=7&gpu' --seconds 600 --hz 60.05 --out chrome-gpu.json
+node frontend/test/page-run.mjs --browser swiftshader --size 960x640 --url 'http://localhost:5173/?demo&seed=7' --out swiftshader-cpu.json
+node frontend/test/page-run.mjs --summarize chrome-gpu.json
+```
+
+`--browser chrome` runs headed Chrome in kiosk mode (full screen) over CDP, `firefox` headed Firefox in kiosk mode over WebDriver BiDi with `privacy.reduceTimerPrecision` off, and `swiftshader` headless Chrome with SwiftShader WebGL in a window of `--size` (default 1280x800; the viewport, in the summary, is smaller by the window frame). Each run gets a temporary profile and the debugging port `--cdp-port` (9333) or `--bidi-port` (9334), which must be free; `--memory-max 3G` runs the browser in a `systemd-run --user` scope with that memory limit. A page that does not load, or a hook that is not installed 5 s after loading, stops the run at once. `--hz` (default 60) is the display rate for counting missed periods, as in the GPU benchmark; intervals above 0.25 s count as pauses. The summary, printed and recomputed by `--summarize`, gives callback work, frame intervals and missed periods for the whole run and after its first minute, the limit changes, the limit the budget settled at and when, and any GPU setup warning or visibility change. Callback work includes the page's simulation, rendering submission and budget, not GPU execution. Without `?debug` the GPU path's live count is not read back and the budget sees the limit instead, so the summary leaves `lastLive` and the limit changes' `live` empty there and cannot show occupancy; compare occupancy in a separate `?debug` run. The hook keeps 250,000 callbacks (10 minutes at 360 Hz) and counts later ones in `overflow`. Keep the machine otherwise idle, and do not switch windows during headed runs. The 2026-12-08 acceptance runs 3 and 4 are in `docs/experiments/2026-12-08-gpu-accept-runs-3-4.md`.
+
 
 ### Bridge setup
 
