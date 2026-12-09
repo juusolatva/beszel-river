@@ -25,17 +25,45 @@ export const replayFrames: Frame[] = [1, 4, 32, 32, 0].map((count, stage) => ({
   })),
 }));
 
+/** Per scenario, [until, frame] pairs: the frame for steps starting before `until` s; the last applies after. */
+const FRAME_SCHEDULES: Record<ReplayScenario, readonly (readonly [until: number, frame: number])[]> = {
+  dense: [[Infinity, 2]],
+  empty: [[Infinity, 4]],
+  draining: [[30, 2], [Infinity, 4]],
+  drained: [[30, 2], [Infinity, 4]],
+  rotation: [[5, 0], [10, 1], [40, 2], [70, 3], [Infinity, 4]],
+};
+
 /**
  * Frame for a step starting at `seconds` of simulation time, so runs at different cadences see the
  * same streams at the same simulated moment. Frame indices are recorded, so validation never
  * reschedules from its own clock.
  */
 export function replayFrameIndex(scenario: ReplayScenario, seconds: number): number {
-  if (scenario === "empty") return 4;
-  if (scenario === "dense") return 2;
-  if (scenario === "draining" || scenario === "drained") return seconds < 30 ? 2 : 4;
-  if (scenario === "rotation") return seconds < 5 ? 0 : seconds < 10 ? 1 : seconds < 40 ? 2 : seconds < 70 ? 3 : 4;
-  throw new Error(`Unknown replay scenario ${String(scenario)}`);
+  if (!Object.hasOwn(FRAME_SCHEDULES, scenario)) throw new Error(`Unknown replay scenario ${String(scenario)}`);
+  const schedule = FRAME_SCHEDULES[scenario];
+  // Indexed rather than for...of: this runs in every timed callback.
+  for (let k = 0; k < schedule.length - 1; k++) if (seconds < schedule[k][0]) return schedule[k][1];
+  return schedule[schedule.length - 1][1];
+}
+
+/** One callback's inputs as `ReplayTrace.append` records them; the harness reuses one object per run. */
+export interface ReplayStep {
+  interval: number;
+  frame: number;
+  width: number;
+  height: number;
+  pixelRatio: number;
+  motion: number;
+  offline: boolean;
+  limit: number;
+  intensity: number;
+  measured: boolean;
+}
+
+/** Whether a trace dimension fits its Uint32Array column. */
+function isTraceDimension(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && value <= 0xffffffff;
 }
 
 /** Full effective inputs, including warmup; arrays never grow inside a callback. */
@@ -69,30 +97,27 @@ export class ReplayTrace {
     this.measured = new Uint8Array(capacity);
   }
 
-  append(interval: number, frame: number, width: number, height: number, pixelRatio: number,
-    motion: number, offline: boolean, limit: number, intensity: number, measured: boolean): void {
-    if (this.length === this.capacity) {
-      this.valid = false;
-      throw new Error("Replay trace overflow: run invalid");
-    }
-    if (!Number.isInteger(width) || width <= 0 || width > 0xffffffff
-      || !Number.isInteger(height) || height <= 0 || height > 0xffffffff) {
-      this.valid = false;
-      throw new Error("Trace dimensions must be positive uint32 integers");
-    }
+  append(step: Readonly<ReplayStep>): void {
+    if (this.length === this.capacity) this.invalid("Replay trace overflow: run invalid");
+    if (!isTraceDimension(step.width) || !isTraceDimension(step.height)) this.invalid("Trace dimensions must be positive uint32 integers");
     const i = this.length++;
-    this.interval[i] = interval;
+    this.interval[i] = step.interval;
     // Canonicalize the effective step once; both backends consume this same Float32 value.
-    this.dt[i] = Math.min(Math.max(0, interval), LOOK.maxDt);
-    this.frame[i] = frame;
-    this.width[i] = width;
-    this.height[i] = height;
-    this.pixelRatio[i] = pixelRatio;
-    this.motion[i] = motion;
-    this.offline[i] = Number(offline);
-    this.limit[i] = limit;
-    this.intensity[i] = intensity;
-    this.measured[i] = Number(measured);
+    this.dt[i] = Math.min(Math.max(0, step.interval), LOOK.maxDt);
+    this.frame[i] = step.frame;
+    this.width[i] = step.width;
+    this.height[i] = step.height;
+    this.pixelRatio[i] = step.pixelRatio;
+    this.motion[i] = step.motion;
+    this.offline[i] = Number(step.offline);
+    this.limit[i] = step.limit;
+    this.intensity[i] = step.intensity;
+    this.measured[i] = Number(step.measured);
+  }
+
+  private invalid(message: string): never {
+    this.valid = false;
+    throw new Error(message);
   }
 }
 
@@ -101,6 +126,14 @@ export interface BudgetDecision { time: number; limit: number; intensity: number
 
 /** A CPU-discovered schedule, tied to the workload it was discovered on. */
 export interface RecordedSchedule { runId: string; scenario: ReplayScenario; motion: number; decisions: BudgetDecision[] }
+
+function isScheduleLimit(limit: number): boolean {
+  return Number.isInteger(limit) && limit > 0 && limit <= REPLAY_CAPACITY;
+}
+
+function isScheduleIntensity(intensity: number): boolean {
+  return intensity > 0 && Number.isFinite(intensity);
+}
 
 /**
  * Preallocated budget decisions in simulation time; entry 0 is the initial state at time 0. Records
@@ -129,20 +162,24 @@ export class BudgetSchedule {
   }
 
   record(time: number, limit: number, intensity: number): void {
-    if (this.length === this.capacity) {
-      this.valid = false;
-      throw new Error("Budget schedule overflow: run invalid");
-    }
-    const previous = this.length ? this.time[this.length - 1] : 0;
-    if (!Number.isFinite(time) || (this.length === 0 ? time !== 0 : time < previous)
-      || !Number.isInteger(limit) || limit <= 0 || limit > REPLAY_CAPACITY || !(intensity > 0) || !Number.isFinite(intensity)) {
-      this.valid = false;
-      throw new Error("Schedule decisions need nondecreasing times from 0, limits within the pool and positive intensity");
-    }
+    if (this.length === this.capacity) this.invalid("Budget schedule overflow: run invalid");
+    const decision = isScheduleLimit(limit) && isScheduleIntensity(intensity);
+    if (!decision || !this.isNextTime(time)) this.invalid("Schedule decisions need nondecreasing times from 0, limits within the pool and positive intensity");
     const i = this.length++;
     this.time[i] = time;
     this.limit[i] = limit;
     this.intensity[i] = intensity;
+  }
+
+  /** The first decision is at time 0; later ones never go back in time. */
+  private isNextTime(time: number): boolean {
+    if (!Number.isFinite(time)) return false;
+    return this.length === 0 ? time === 0 : time >= this.time[this.length - 1];
+  }
+
+  private invalid(message: string): never {
+    this.valid = false;
+    throw new Error(message);
   }
 
   decisions(): BudgetDecision[] {
@@ -176,15 +213,17 @@ export class ScheduleCursor {
   }
 }
 
+/** Whether callback `i` applies a limit or intensity other than `previous` (any, at the start). */
+function changesDecision(previous: BudgetDecision | undefined, trace: ReplayTrace, i: number): boolean {
+  return !previous || previous.limit !== trace.limit[i] || previous.intensity !== trace.intensity[i];
+}
+
 /** The decisions a run applied, from its trace: each change with its callback and step start time. */
 export function effectiveDecisions(trace: ReplayTrace) {
   const decisions: (BudgetDecision & { callback: number })[] = [];
   let time = 0;
   for (let i = 0; i < trace.length; i++) {
-    const previous = decisions.at(-1);
-    if (!previous || previous.limit !== trace.limit[i] || previous.intensity !== trace.intensity[i]) {
-      decisions.push({ callback: i, time, limit: trace.limit[i], intensity: trace.intensity[i] });
-    }
+    if (changesDecision(decisions.at(-1), trace, i)) decisions.push({ callback: i, time, limit: trace.limit[i], intensity: trace.intensity[i] });
     time += trace.dt[i];
   }
   return decisions;
@@ -311,23 +350,61 @@ export function summarizeOccupancy(trace: ReplayTrace, counts: Uint32Array) {
 export const replayIds = ["", ...new Set(replayFrames.flatMap((frame) => frame.streams.map((stream) => stream.id)))];
 const replayIdIndices = new Map(replayIds.map((id, i) => [id, i]));
 
+/** Total, per-slot and per-slot identity counts of a validation replay, one row per callback. */
+class ReplayCounts {
+  readonly counts: Uint32Array;
+  readonly perSlot: Uint32Array;
+  readonly perSlotIdentity: Uint16Array;
+
+  constructor(length: number) {
+    this.counts = new Uint32Array(length);
+    this.perSlot = new Uint32Array(length * MAX_STREAMS);
+    this.perSlotIdentity = new Uint16Array(length * MAX_STREAMS);
+  }
+
+  /** Callback `i`'s live total, each slot's count from `slotCount` and the ID each slot holds. */
+  record(i: number, total: number, streams: StreamSet, slotCount: (slot: number) => number): void {
+    this.counts[i] = total;
+    for (let slot = 0; slot < MAX_STREAMS; slot++) {
+      this.perSlot[i * MAX_STREAMS + slot] = slotCount(slot);
+      this.perSlotIdentity[i * MAX_STREAMS + slot] = replayIdIndices.get(streams.slots[slot].id)!;
+    }
+  }
+
+  result(trace: ReplayTrace) {
+    const { counts, perSlot, perSlotIdentity } = this;
+    return { counts, perSlot, ids: replayIds, perSlotIdentity, occupancy: summarizeOccupancy(trace, counts) };
+  }
+}
+
 /** Untimed replay records total and per-slot exact counts without influencing timed work. */
 export function validateCpuTrace(trace: ReplayTrace) {
   if (!trace.valid) throw new Error("Cannot validate an invalid trace");
   const cpu = new CpuReplay(trace.length ? trace.motion[0] : 1);
-  const counts = new Uint32Array(trace.length);
-  const perSlot = new Uint32Array(trace.length * MAX_STREAMS);
-  const ids = replayIds;
-  const idIndices = replayIdIndices;
-  const perSlotIdentity = new Uint16Array(trace.length * MAX_STREAMS);
-  for (let i = 0; i < trace.length; i++) {
-    counts[i] = cpu.step(trace, i);
-    for (let slot = 0; slot < MAX_STREAMS; slot++) {
-      perSlot[i * MAX_STREAMS + slot] = cpu.streams.slots[slot].particles;
-      perSlotIdentity[i * MAX_STREAMS + slot] = idIndices.get(cpu.streams.slots[slot].id)!;
-    }
+  const recorded = new ReplayCounts(trace.length);
+  const slotCount = (slot: number) => cpu.streams.slots[slot].particles;
+  for (let i = 0; i < trace.length; i++) recorded.record(i, cpu.step(trace, i), cpu.streams, slotCount);
+  return { cpu, ...recorded.result(trace) };
+}
+
+/**
+ * Live particles in a state readback, counted per stream slot into `slotCounts`. Fails on the sticky
+ * spawn-counter overflow marker and on a live particle whose generation differs from its slot's.
+ */
+function countGpuState(state: ArrayBuffer, commands: Uint32Array, slotCounts: Uint32Array, callback: number): number {
+  const words = new Uint32Array(state), floats = new Float32Array(state);
+  slotCounts.fill(0);
+  let total = 0;
+  for (let p = 0; p < REPLAY_CAPACITY; p++) {
+    const o = p * 16;
+    if (floats[o + 10] !== 0) throw new Error(`Spawn counter overflow marker at particle ${p}, callback ${callback}: run invalid`);
+    if (!words[o + 14]) continue;
+    const slot = words[o + 12];
+    if (slot >= MAX_STREAMS || words[o + 13] !== commands[slot * 4]) throw new Error(`Stale stream generation at particle ${p}, callback ${callback}: run invalid`);
+    slotCounts[slot]++;
+    total++;
   }
-  return { cpu, counts, perSlot, ids, perSlotIdentity, occupancy: summarizeOccupancy(trace, counts) };
+  return total;
 }
 
 /**
@@ -338,42 +415,27 @@ export function validateCpuTrace(trace: ReplayTrace) {
 export function validateGpuTrace(gl: WebGL2RenderingContext, trace: ReplayTrace) {
   if (!trace.valid) throw new Error("Cannot validate an invalid trace");
   const gpu = new GpuReplay(gl, trace.length ? trace.motion[0] : 1);
-  const counts = new Uint32Array(trace.length);
-  const perSlot = new Uint32Array(trace.length * MAX_STREAMS);
-  const perSlotIdentity = new Uint16Array(trace.length * MAX_STREAMS);
+  const recorded = new ReplayCounts(trace.length);
   const state = new ArrayBuffer(REPLAY_CAPACITY * 64);
-  const words = new Uint32Array(state), floats = new Float32Array(state);
+  // A zero step changes nothing, so its counts are the previous step's.
   const slotCounts = new Uint32Array(MAX_STREAMS);
+  const slotCount = (slot: number) => slotCounts[slot];
   let total = 0;
   try {
     for (let i = 0; i < trace.length; i++) {
       gpu.step(trace, i);
       if (trace.dt[i] > 0) {
         readGpuState(gl, gpu.particles, state);
-        const commands = gpu.particles.lifecycle.commands;
-        slotCounts.fill(0);
-        total = 0;
-        for (let p = 0; p < REPLAY_CAPACITY; p++) {
-          const o = p * 16;
-          if (floats[o + 10] !== 0) throw new Error(`Spawn counter overflow marker at particle ${p}, callback ${i}: run invalid`);
-          if (!words[o + 14]) continue;
-          const slot = words[o + 12];
-          if (slot >= MAX_STREAMS || words[o + 13] !== commands[slot * 4]) throw new Error(`Stale stream generation at particle ${p}, callback ${i}: run invalid`);
-          slotCounts[slot]++;
-          total++;
-        }
+        total = countGpuState(state, gpu.particles.lifecycle.commands, slotCounts, i);
       }
-      counts[i] = total;
-      for (let slot = 0; slot < MAX_STREAMS; slot++) {
-        perSlot[i * MAX_STREAMS + slot] = slotCounts[slot];
-        perSlotIdentity[i * MAX_STREAMS + slot] = replayIdIndices.get(gpu.streams.slots[slot].id)!;
-      }
+      recorded.record(i, total, gpu.streams, slotCount);
     }
     readGpuState(gl, gpu.particles, state);
   } finally {
     gpu.dispose();
   }
-  return { counts, perSlot, ids: replayIds, perSlotIdentity, finalState: state, occupancy: summarizeOccupancy(trace, counts) };
+  const { occupancy, ...series } = recorded.result(trace);
+  return { ...series, finalState: state, occupancy };
 }
 
 /** Compare two final states: identity words exactly, and the largest float difference. */
@@ -394,34 +456,58 @@ export function compareGpuStates(a: ArrayBuffer, b: ArrayBuffer): { identityMatc
  * a boundary is split between both windows. A trailing partial window is left out.
  */
 export function fiveSecondWindows(trace: ReplayTrace, counts: Uint32Array, perSlot: Uint32Array) {
-  const windows: { start: number; frames: number[]; total: number; perSlot: number[] }[] = [];
-  let time = 0, end = 5, weight = 0, total = 0;
-  let slots = new Array<number>(MAX_STREAMS).fill(0);
-  let frames = new Set<number>();
-  for (let i = 0; i < trace.length; i++) {
-    if (!trace.measured[i] || trace.dt[i] <= 0) continue;
-    let remaining = trace.dt[i];
+  const windows = new WindowSplitter(trace, counts, perSlot);
+  for (let i = 0; i < trace.length; i++) if (trace.measured[i] && trace.dt[i] > 0) windows.add(i);
+  return windows.closed;
+}
+
+/** A closed five-second window: simulation-time-weighted mean total and per-slot counts. */
+export interface OccupancyWindow { start: number; frames: number[]; total: number; perSlot: number[] }
+
+/** Accumulates `fiveSecondWindows`' current window, closing it at each five-second boundary. */
+class WindowSplitter {
+  readonly closed: OccupancyWindow[] = [];
+  private time = 0;
+  private end = 5;
+  private weight = 0;
+  private total = 0;
+  private slots = new Array<number>(MAX_STREAMS).fill(0);
+  private frames = new Set<number>();
+
+  constructor(private readonly trace: ReplayTrace, private readonly counts: Uint32Array, private readonly perSlot: Uint32Array) {}
+
+  /** Callback `i`'s step at its post-step counts, split across any boundary it crosses. */
+  add(i: number): void {
+    let remaining = this.trace.dt[i];
     while (remaining > 0) {
-      const part = Math.min(remaining, end - time);
-      weight += part;
-      total += part * counts[i];
-      for (let slot = 0; slot < MAX_STREAMS; slot++) slots[slot] += part * perSlot[i * MAX_STREAMS + slot];
-      frames.add(trace.frame[i]);
-      time += part;
+      const part = Math.min(remaining, this.end - this.time);
+      this.accumulate(i, part);
+      this.time += part;
       remaining -= part;
       // Close at the boundary, tolerating rounding in the summed steps.
-      if (end - time <= 1e-9) {
-        windows.push({ start: end - 5, frames: [...frames].sort((a, b) => a - b), total: total / weight, perSlot: slots.map((v) => v / weight) });
-        time = end;
-        end += 5;
-        weight = total = 0;
-        slots = new Array<number>(MAX_STREAMS).fill(0);
-        frames = new Set();
-        if (remaining <= 1e-9) remaining = 0;
-      }
+      if (this.end - this.time > 1e-9) continue;
+      this.close();
+      if (remaining <= 1e-9) remaining = 0;
     }
   }
-  return windows;
+
+  /** `part` s of callback `i`'s step, weighted by its counts. */
+  private accumulate(i: number, part: number): void {
+    this.weight += part;
+    this.total += part * this.counts[i];
+    for (let slot = 0; slot < MAX_STREAMS; slot++) this.slots[slot] += part * this.perSlot[i * MAX_STREAMS + slot];
+    this.frames.add(this.trace.frame[i]);
+  }
+
+  private close(): void {
+    const { weight } = this;
+    this.closed.push({ start: this.end - 5, frames: [...this.frames].sort((a, b) => a - b), total: this.total / weight, perSlot: this.slots.map((v) => v / weight) });
+    this.time = this.end;
+    this.end += 5;
+    this.weight = this.total = 0;
+    this.slots = new Array<number>(MAX_STREAMS).fill(0);
+    this.frames = new Set();
+  }
 }
 
 /** The performance-run parity bound for a window's CPU mean: `max(5 particles, 5%)` (decided 2026-11-16). */
@@ -435,6 +521,41 @@ export interface ParityWindow {
   worstStream: { slot: number; cpu: number; gpu: number; bound: number; withinBound: boolean } | null;
 }
 
+/** The total and per-slot counts a validation replay recorded per callback. */
+export interface ReplayCountSeries { counts: Uint32Array; perSlot: Uint32Array }
+
+/** `drained` passes only with no live particle in either replay at any measured callback. */
+function drainedParity(trace: ReplayTrace, cpu: ReplayCountSeries, gpu: ReplayCountSeries) {
+  let nonzero = 0;
+  for (let i = 0; i < trace.length; i++) if (trace.measured[i] && (cpu.counts[i] || gpu.counts[i])) nonzero++;
+  return { rule: "zero live particles in both replays throughout the measurement", gated: true, passed: nonzero === 0, nonzeroCallbacks: nonzero, windows: [] as ParityWindow[] };
+}
+
+/** One aligned window of the gate, from the CPU replay's window and the GPU replay's. */
+function parityWindow(cpu: OccupancyWindow, gpu: OccupancyWindow): ParityWindow {
+  const bound = parityBound(cpu.total);
+  const { worstSlot, worstRatio, streamsOutsideBound } = streamDifferences(cpu.perSlot, gpu.perSlot);
+  return { start: cpu.start, frames: cpu.frames, cpu: cpu.total, gpu: gpu.total, bound,
+    pass: Math.abs(cpu.total - gpu.total) <= bound, streamsOutsideBound,
+    worstStream: worstSlot < 0 ? null : { slot: worstSlot, cpu: cpu.perSlot[worstSlot], gpu: gpu.perSlot[worstSlot],
+      bound: parityBound(cpu.perSlot[worstSlot]), withinBound: worstRatio <= 1 } };
+}
+
+/**
+ * Streams outside their bound, and the one furthest outside it. Streams are ranked by difference
+ * relative to their own bound, so a small stream outside its 5-particle floor is not hidden by a
+ * larger absolute difference inside a wide bound.
+ */
+function streamDifferences(cpu: readonly number[], gpu: readonly number[]) {
+  let worstSlot = -1, worstRatio = 0, streamsOutsideBound = 0;
+  for (let slot = 0; slot < MAX_STREAMS; slot++) {
+    const ratio = Math.abs(cpu[slot] - gpu[slot]) / parityBound(cpu[slot]);
+    if (ratio > 1) streamsOutsideBound++;
+    if (ratio > worstRatio) { worstRatio = ratio; worstSlot = slot; }
+  }
+  return { worstSlot, worstRatio, streamsOutsideBound };
+}
+
 /**
  * Occupancy parity between a trace's untimed CPU and GPU replays, decided on 2026-11-16: in every
  * aligned five-second window of a steady scenario (`dense` at any limit, `empty`), the total
@@ -445,32 +566,11 @@ export interface ParityWindow {
  * throughout the measurement. A failed gate makes the performance comparison inconclusive;
  * `passed: null` means the scenario is not gated or no complete window was measured.
  */
-export function occupancyParity(trace: ReplayTrace, scenario: ReplayScenario,
-  cpu: { counts: Uint32Array; perSlot: Uint32Array }, gpu: { counts: Uint32Array; perSlot: Uint32Array }) {
+export function occupancyParity(trace: ReplayTrace, scenario: ReplayScenario, cpu: ReplayCountSeries, gpu: ReplayCountSeries) {
   const rule = "total mean live count per aligned 5 s window within max(5 particles, 5% of the CPU mean); per-stream reported, not gated";
-  if (scenario === "drained") {
-    let nonzero = 0;
-    for (let i = 0; i < trace.length; i++) if (trace.measured[i] && (cpu.counts[i] || gpu.counts[i])) nonzero++;
-    return { rule: "zero live particles in both replays throughout the measurement", gated: true, passed: nonzero === 0, nonzeroCallbacks: nonzero, windows: [] as ParityWindow[] };
-  }
-  const cpuWindows = fiveSecondWindows(trace, cpu.counts, cpu.perSlot);
+  if (scenario === "drained") return drainedParity(trace, cpu, gpu);
   const gpuWindows = fiveSecondWindows(trace, gpu.counts, gpu.perSlot);
-  const windows = cpuWindows.map((window, k): ParityWindow => {
-    const other = gpuWindows[k];
-    const bound = parityBound(window.total);
-    // Streams are ranked by difference relative to their own bound, so a small stream outside its
-    // 5-particle floor is not hidden by a larger absolute difference inside a wide bound.
-    let worstSlot = -1, worstRatio = 0, streamsOutsideBound = 0;
-    for (let slot = 0; slot < MAX_STREAMS; slot++) {
-      const ratio = Math.abs(window.perSlot[slot] - other.perSlot[slot]) / parityBound(window.perSlot[slot]);
-      if (ratio > 1) streamsOutsideBound++;
-      if (ratio > worstRatio) { worstRatio = ratio; worstSlot = slot; }
-    }
-    return { start: window.start, frames: window.frames, cpu: window.total, gpu: other.total, bound,
-      pass: Math.abs(window.total - other.total) <= bound, streamsOutsideBound,
-      worstStream: worstSlot < 0 ? null : { slot: worstSlot, cpu: window.perSlot[worstSlot], gpu: other.perSlot[worstSlot],
-        bound: parityBound(window.perSlot[worstSlot]), withinBound: worstRatio <= 1 } };
-  });
+  const windows = fiveSecondWindows(trace, cpu.counts, cpu.perSlot).map((window, k) => parityWindow(window, gpuWindows[k]));
   const gated = scenario === "dense" || scenario === "empty";
   return { rule: gated ? rule : `${rule}; ${scenario} phases are reported, not gated`, gated,
     // A measurement shorter than one window decides nothing.

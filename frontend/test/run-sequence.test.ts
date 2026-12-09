@@ -9,8 +9,8 @@ const CONFIG: SequenceConfig = { viewports: ["960x640", "full"], workloads: [...
 /** `seconds` of 0.1 s steps (the clamp) after a zero first callback, with counts from `count(time after the step)`. */
 function trace(seconds: number, count: (time: number) => number) {
   const t = new ReplayTrace(seconds * 10 + 1);
-  t.append(0, 2, 960, 640, 1, 1, false, REPLAY_CAPACITY, 1, false);
-  for (let k = 0; k < seconds * 10; k++) t.append(0.1, 2, 960, 640, 1, 1, false, REPLAY_CAPACITY, 1, true);
+  t.append({ interval: 0, frame: 2, width: 960, height: 640, pixelRatio: 1, motion: 1, offline: false, limit: REPLAY_CAPACITY, intensity: 1, measured: false });
+  for (let k = 0; k < seconds * 10; k++) t.append({ interval: 0.1, frame: 2, width: 960, height: 640, pixelRatio: 1, motion: 1, offline: false, limit: REPLAY_CAPACITY, intensity: 1, measured: true });
   const counts = new Uint32Array(t.length);
   let time = 0;
   for (let i = 0; i < t.length; i++) counts[i] = count(time += t.dt[i]);
