@@ -93,7 +93,7 @@ function isRecordedSchedule(schedule: unknown): boolean {
   return Array.isArray(decisions) && typeof runId === "string";
 }
 
-const isFiniteAtLeast = (value: number, min: number) => Number.isFinite(value) && value >= min;
+const isFiniteNonNegative = (value: number) => Number.isFinite(value) && value >= 0;
 
 /** Option rules in the order they are checked; the first one broken names the error. */
 const OPTION_RULES: readonly [broken: (config: BenchmarkConfig, options: BenchmarkOptions) => boolean, message: string][] = [
@@ -108,9 +108,10 @@ const OPTION_RULES: readonly [broken: (config: BenchmarkConfig, options: Benchma
   [(c, o) => !!c.schedule && o.limit !== undefined, "A schedule replay takes its limits from the schedule"],
   [(c) => !!c.schedule && (c.scenario !== c.schedule.scenario || c.motion !== c.schedule.motion), "Replay a schedule on the scenario and motion it was discovered with"],
   [(c) => !Number.isInteger(c.scheduleCapacity) || c.scheduleCapacity <= 0, "Schedule capacity must be a positive integer"],
-  [(c) => !(c.refreshHz > 0) || !Number.isFinite(c.refreshHz) || !c.conditions.trim(), "Record refresh rate and power/thermal/load conditions"],
-  [(c) => !isFiniteAtLeast(c.warmupSeconds, 0) || !Number.isFinite(c.measureSeconds) || c.measureSeconds <= 0, "Invalid measurement duration"],
-  [(c) => !isFiniteAtLeast(c.settleSeconds, 0), "Invalid settle time"],
+  // `conditions` may be missing when the options come from a console or saved JSON.
+  [(c) => !(c.refreshHz > 0) || !Number.isFinite(c.refreshHz) || !c.conditions?.trim(), "Record refresh rate and power/thermal/load conditions"],
+  [(c) => !isFiniteNonNegative(c.warmupSeconds) || !Number.isFinite(c.measureSeconds) || c.measureSeconds <= 0, "Invalid measurement duration"],
+  [(c) => !isFiniteNonNegative(c.settleSeconds), "Invalid settle time"],
   [(c) => !Number.isInteger(c.traceCapacity) || c.traceCapacity <= 0, "Trace capacity must be a positive integer"],
   [(c) => !(REPLAY_LIMITS as readonly number[]).includes(c.limit) || !(c.motion >= 0 && c.motion <= 1), "Invalid replay limit or motion"],
 ];
@@ -274,8 +275,11 @@ class TimedRun {
   private settleWait = false;
   private last: number | undefined;
   private start: number | undefined;
-  /** The trace row being appended, reused by every callback. */
+  /** The trace row being appended, reused by every callback; its interval and pixel ratio are the step's. */
   private readonly input: ReplayStep;
+  /** The step in progress: its trace index and effective dt. */
+  private index = 0;
+  private dt = 0;
 
   constructor(private readonly run: TimedRunSetup) {
     const { cursor, budget, config: { motion } } = run;
@@ -291,12 +295,12 @@ class TimedRun {
     const seconds = (now - this.start) / 1000;
     this.advanceWindow(seconds);
     if (this.measureFrom !== undefined && seconds >= this.measureFrom + this.run.config.measureSeconds) return false;
-    const interval = this.last === undefined ? 0 : (now - this.last) / 1000;
+    this.input.interval = this.last === undefined ? 0 : (now - this.last) / 1000;
     this.last = now;
-    const pixelRatio = this.resize();
+    this.input.pixelRatio = this.resize();
     this.measuring = this.measureFrom !== undefined;
-    const i = this.appendStep(interval, pixelRatio);
-    this.timeStep(i, interval, pixelRatio);
+    this.appendStep();
+    this.timeStep();
     return true;
   }
 
@@ -336,8 +340,8 @@ class TimedRun {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  /** Appends this callback's inputs to the trace; returns its index. */
-  private appendStep(interval: number, pixelRatio: number): number {
+  /** Appends this callback's inputs to the trace, setting `index` and `dt`. */
+  private appendStep(): void {
     const { cursor, trace, config } = this.run;
     if (cursor) {
       cursor.advance(this.simulationTime);
@@ -345,57 +349,55 @@ class TimedRun {
       this.stepIntensity = cursor.intensity;
     }
     const input = this.input;
-    input.interval = interval;
     input.frame = replayFrameIndex(config.scenario, this.simulationTime);
     input.width = this.width;
     input.height = this.height;
-    input.pixelRatio = pixelRatio;
     input.limit = this.stepLimit;
     input.intensity = this.stepIntensity;
     input.measured = this.measuring;
     trace.append(input);
-    const i = trace.length - 1;
+    this.index = trace.length - 1;
+    this.dt = trace.dt[this.index];
     // Both backends must be able to replay every trace; the GPU rejects tiny positive steps.
-    if (!replayableStep(trace.dt[i])) {
+    if (!replayableStep(this.dt)) {
       trace.valid = false;
       throw new Error("Callback interval below 1/256 s: run invalid (GPU step contract)");
     }
-    return i;
   }
 
-  /** Simulates and renders step `i`, timing both spans, then lets the budget see them. */
-  private timeStep(i: number, interval: number, pixelRatio: number): void {
+  /** Simulates and renders the step, timing both spans, then lets the budget see them. */
+  private timeStep(): void {
     const { counters, gpuTimer } = this.run;
-    const dt = this.run.trace.dt[i];
+    const { dt } = this;
     counters.uploadedBytes = counters.textureUploadBytes = counters.drawCalls = counters.particleDrawCapacity = 0;
     // Polling and query calls belong to callback work, outside the simulation and submission spans.
     gpuTimer?.poll();
     const measuredStep = this.measuring && dt > 0;
-    this.timeSpans(i, dt, pixelRatio, measuredStep && this.beginGpuTiming(i));
+    this.timeSpans(measuredStep && this.beginGpuTiming());
     if (measuredStep) this.measuredSteps++;
     this.simulationTime += dt;
-    if (dt > 0) this.updateBudget(interval, this.workSeconds);
-    if (this.measuring) this.record(interval);
+    if (dt > 0) this.updateBudget();
+    if (this.measuring) this.record();
   }
 
   /** Starts timing a measured step's GPU work, if timer queries are available and have room. */
-  private beginGpuTiming(i: number): boolean {
+  private beginGpuTiming(): boolean {
     const { gpuTimer } = this.run;
-    return gpuTimer !== null && gpuTimer.beginSimulation(i);
+    return gpuTimer !== null && gpuTimer.beginSimulation(this.index);
   }
 
   /**
-   * The simulation and submission spans of step `i`, kept in `simulationMs`, `submissionMs` and `workSeconds`. With
+   * The simulation and submission spans of the step, kept in `simulationMs`, `submissionMs` and `workSeconds`. With
    * `timing`, the GPU timer's query switch sits between them, so neither span (nor the budget's
    * input) includes query calls.
    */
-  private timeSpans(i: number, dt: number, pixelRatio: number, timing: boolean): void {
+  private timeSpans(timing: boolean): void {
     const simBegin = performance.now();
-    this.simulate(i);
+    this.simulate();
     const simEnd = performance.now();
     if (timing) this.run.gpuTimer!.beginRender();
     const renderBegin = performance.now();
-    if (dt > 0) this.render(dt, pixelRatio);
+    if (this.dt > 0) this.render();
     const end = performance.now();
     if (timing) this.run.gpuTimer!.endRender();
     this.simulationMs = simEnd - simBegin;
@@ -404,13 +406,13 @@ class TimedRun {
     this.workSeconds = (simEnd - simBegin + end - renderBegin) / 1000;
   }
 
-  private simulate(i: number): void {
+  private simulate(): void {
     const { cpu, gpu, trace } = this.run;
     if (!cpu) {
-      gpu!.step(trace, i);
+      gpu!.step(trace, this.index);
       return;
     }
-    if (cpu.step(trace, i) !== 0 && this.mustBeEmpty()) throw new Error("Drained measurement still has live particles: run invalid");
+    if (cpu.step(trace, this.index) !== 0 && this.mustBeEmpty()) throw new Error("Drained measurement still has live particles: run invalid");
   }
 
   /** A measured `drained` step must leave no live particle. */
@@ -418,23 +420,25 @@ class TimedRun {
     return this.drained && this.measuring;
   }
 
-  private render(dt: number, pixelRatio: number): void {
+  private render(): void {
     const { cpu, gpu, renderer } = this.run;
+    const { dt, input: { pixelRatio } } = this;
     if (cpu) renderer.render(cpu.particles, cpu.streams.chroma, pixelRatio, dt, this.width / this.height);
     else renderer.renderGpu(gpu!.drawer, dt, this.width / this.height, pixelRatio, gpu!.particles.globalHue, gpu!.intensity);
   }
 
   /** Only exact CPU counts reach the budget; it sees simulation and render submission, as in main.ts. */
-  private updateBudget(interval: number, workSeconds: number): void {
+  private updateBudget(): void {
     const { budget, cpu, discovered } = this.run;
-    if (!budget?.update(interval, cpu!.particles.count, workSeconds)) return;
+    if (!budget?.update(this.input.interval, cpu!.particles.count, this.workSeconds)) return;
     this.stepLimit = budget.limit;
     this.stepIntensity = budget.intensityScale;
     discovered!.record(this.simulationTime, this.stepLimit, this.stepIntensity);
   }
 
-  private record(interval: number): void {
+  private record(): void {
     const { counters, config, samples } = this.run;
+    const { interval } = this.input;
     samples.simulation[this.measured] = this.simulationMs;
     samples.submission[this.measured] = this.submissionMs;
     samples.intervals[this.measured++] = interval * 1000;
