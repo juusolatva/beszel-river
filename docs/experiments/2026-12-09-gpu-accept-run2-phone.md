@@ -13,9 +13,9 @@ final state matched its validation replay. Phone results are reported, not gated
 proposal's focused set: every workload (`dense-10000`, `dense-8000`, `dense-2500`, `dense-1000`, `drop-2500`,
 `draining`, `drained`, `rotation`), both viewports, three repetitions with CPU/GPU order alternating, plus each
 viewport's CPU adaptive discovery and three CPU-schedule replay pairs; 30 s warmup (60 s for `drained`), 60 s
-measured, seed 42, capacity 10,000. 113 planned runs; three failed (960×640: `dense-1000` GPU, `draining` CPU
-and schedule-replay GPU, all repetition 3) and were retried at the end of the sequence at the same size, so
-110 results, all valid.
+measured, seed 42, capacity 10,000. 110 planned runs, 113 attempts: three failed (960×640: `dense-1000` GPU, `draining`
+CPU and schedule-replay GPU, all repetition 3) and were retried at the end of the sequence at the same size
+(the page appends retries to its plan, so it reports 113/113), giving 110 results, all valid.
 
 | Conditions as entered | Renderer as reported | Viewports (framebuffer @ DPR) | Runs | Span (UTC) | Battery |
 |---|---|---|---|---|---|
