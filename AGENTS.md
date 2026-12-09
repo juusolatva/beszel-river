@@ -87,17 +87,17 @@ CodeScene guides maintainability work. Check a file with `cs review <file>`, and
 
 - **Bridge (PR #164):** `bridge/src/pipeline/mix.ts`, `bridge/src/pipeline/hosts.ts` and `bridge/src/config.ts`.
 - **Frontend (PR #165):** `frontend/src/source/stream.ts`, `frontend/src/render/renderer.ts`, `frontend/src/sim/gpu-lifecycle.ts` and `frontend/src/sim/streams.ts`.
+- **GPU benchmark harness (2026-12-09):** `frontend/test/fixtures/gpu-replay.ts` (5.92 → 9.68; `ReplayTrace.append` takes one `ReplayStep`, which the harness reuses) and `frontend/test/gpu-benchmark.browser.ts` (6.30 → 9.68; the timed callback is `TimedRun.callback`). By user decision the timed loop was refactored before the GPU switch. It keeps every `performance.now()` call, layout read and GL call in the same order, and allocates nothing per callback. A differential snapshot of both files' outputs against `main` was byte-identical: fake-GL benchmark runs on both backends, and the replay functions on seeded traces. So were real-shader lifecycle replays on SwiftShader. Alternating timed runs on the X280's UHD 620 matched `main` within run-to-run noise. Remaining issue: file-level Primitive Obsession.
 
 What remains, scores as of 2026-12-06:
 
 - **Next: the GPU test analysis code.** These files compute the GPU gates and results recorded in `docs/PLAN.md` and `docs/experiments`:
-  - `frontend/test/fixtures/gpu-replay.ts` (5.92): `validateGpuTrace`, `occupancyParity`, `BudgetSchedule.record`, and `ReplayTrace.append` with 10 arguments.
   - `frontend/test/fixtures/occupancy-gate.ts` (7.66): `validateRuns`, `runGate`.
   - `frontend/test/fixtures/run-sequence.ts` (7.78): `buildRunPlan`, `ledgerMarkdown`.
 
   Besides their unit tests, check a refactoring by recomputing the gates from the recorded runs in `docs/experiments`. The results must not change.
 - **Browser harnesses in `frontend/test/` (6.3–8.75):**
-  - Benchmark timing loops: `gpu-benchmark.browser.ts`, `cpu-benchmark.browser.ts` and `gpu-sequence.browser.ts`. Leave them until after the production GPU switch: new runs must stay comparable with the recorded ones.
+  - Benchmark timing loops: `cpu-benchmark.browser.ts` and `gpu-sequence.browser.ts`. Leave them until after the production GPU switch: new runs must stay comparable with the recorded ones. A change to a timed loop needs the same evidence as `gpu-benchmark.browser.ts` got (above): unchanged call order, no per-callback allocation, and paired runs against `main`.
   - Large check functions: `gpu-lifecycle.browser.ts`, `gpu-occupancy.browser.ts` (not `gpu-occupancy-gate.browser.ts`, which scores 9.24), `gpu-allocation.browser.ts`, `gpu-particles.browser.ts`, `gpu-replay-lifecycle.browser.ts` and `renderer.browser.ts`. Change these only with a headless Chromium run of the changed file (see Testing).
 - **Production code between 9.0 and 9.5:**
   - `ParticleSystem.step` in `frontend/src/sim/particles.ts` (9.01): leave it. It is the hot path, inlined on purpose and accepted on the X280 CPU benchmark; any change needs the paired CPU benchmark.
