@@ -41,11 +41,11 @@ function buildTrace(motion: number, segments: Segment[]): ReplayTrace {
   }
   const trace = new ReplayTrace(length);
   const first = segments[0];
-  trace.append(0, first.frame, first.width ?? 1152, first.height ?? 768, first.pixelRatio ?? 1.2, motion, false, REPLAY_CAPACITY, 1, true);
+  trace.append({ interval: 0, frame: first.frame, width: first.width ?? 1152, height: first.height ?? 768, pixelRatio: first.pixelRatio ?? 1.2, motion, offline: false, limit: REPLAY_CAPACITY, intensity: 1, measured: true });
   time = 0;
   for (const s of segments) {
     const append = () => {
-      trace.append(s.interval, s.frame, s.width ?? 1152, s.height ?? 768, s.pixelRatio ?? 1.2, motion, s.offline ?? false, REPLAY_CAPACITY, 1, true);
+      trace.append({ interval: s.interval, frame: s.frame, width: s.width ?? 1152, height: s.height ?? 768, pixelRatio: s.pixelRatio ?? 1.2, motion, offline: s.offline ?? false, limit: REPLAY_CAPACITY, intensity: 1, measured: true });
       time += trace.dt[trace.length - 1];
     };
     if (s.until === 0) append();
@@ -127,8 +127,8 @@ function hiddenTab(gl: WebGL2RenderingContext, motion: number) {
 function zeroSteps(gl: WebGL2RenderingContext, motion: number) {
   const trace = buildTrace(motion, [{ until: 3, interval: 1 / 30, frame: 1 }]);
   const zeros = new ReplayTrace(trace.length + 5);
-  for (let i = 0; i < trace.length; i++) zeros.append(trace.interval[i], 1, 1152, 768, 1.2, motion, false, REPLAY_CAPACITY, 1, true);
-  for (let k = 0; k < 5; k++) zeros.append(0, 1, 1152, 768, 1.2, motion, false, REPLAY_CAPACITY, 1, true);
+  for (let i = 0; i < trace.length; i++) zeros.append({ interval: trace.interval[i], frame: 1, width: 1152, height: 768, pixelRatio: 1.2, motion, offline: false, limit: REPLAY_CAPACITY, intensity: 1, measured: true });
+  for (let k = 0; k < 5; k++) zeros.append({ interval: 0, frame: 1, width: 1152, height: 768, pixelRatio: 1.2, motion, offline: false, limit: REPLAY_CAPACITY, intensity: 1, measured: true });
   const gpu = new GpuReplay(gl, motion), cpu = new CpuReplay(motion);
   const before = new ArrayBuffer(REPLAY_CAPACITY * 64), after = new ArrayBuffer(REPLAY_CAPACITY * 64);
   try {

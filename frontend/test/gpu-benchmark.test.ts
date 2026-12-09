@@ -119,6 +119,11 @@ describe("GPU backend", () => {
     expect((await run).validation.finalStateMatches).toBe(true);
   });
 
+  it("asks for conditions rather than failing on a missing field", async () => {
+    stubPage();
+    await expect(runGpuBenchmark({ refreshHz: 60 } as Parameters<typeof runGpuBenchmark>[0])).rejects.toThrow(/Record refresh rate and power\/thermal\/load conditions/);
+  });
+
   it("rejects unknown backends", async () => {
     stubPage();
     await expect(runGpuBenchmark({ backend: "webgpu" as "gpu", refreshHz: 60, conditions: "unit fixture" })).rejects.toThrow(/cpu or gpu/);

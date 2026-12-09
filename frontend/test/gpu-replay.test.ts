@@ -2,12 +2,17 @@ import { describe, expect, it } from "vitest";
 import { LOOK } from "../src/config";
 import { callsTo, createFakeGl } from "./fake-gl";
 import { BudgetSchedule, compareGpuStates, CpuReplay, effectiveDecisions, fiveSecondWindows, occupancyParity, parityBound, GpuReplay, MIN_GPU_STEP, REPLAY_CAPACITY, ReplayTrace, replayableStep,
-  replayFrames, replayFrameIndex, replayIds, ScheduleCursor, summarizeOccupancy, validateCpuTrace, validateGpuTrace } from "./fixtures/gpu-replay";
+  replayFrames, replayFrameIndex, replayIds, ScheduleCursor, summarizeOccupancy, validateCpuTrace, validateGpuTrace, type ReplayStep } from "./fixtures/gpu-replay";
+
+/** A trace row: 1/10 s of the dense frame at 960×640, measured, limit 1000, with `fields` replaced. */
+function traceStep(fields: Partial<ReplayStep> = {}): ReplayStep {
+  return { interval: 0.1, frame: 2, width: 960, height: 640, pixelRatio: 1, motion: 1, offline: false, limit: 1000, intensity: 1, measured: true, ...fields };
+}
 
 /** A short trace on the four-stream frame: one zero callback, then steady 30 Hz steps. */
 function shortTrace(length: number, motion = 1): ReplayTrace {
   const trace = new ReplayTrace(length);
-  for (let i = 0; i < length; i++) trace.append(i === 0 ? 0 : 1 / 30, 1, 960, 640, 1, motion, i === length - 1, 9000, 1.25, i > 0);
+  for (let i = 0; i < length; i++) trace.append(traceStep({ interval: i === 0 ? 0 : 1 / 30, frame: 1, motion, offline: i === length - 1, limit: 9000, intensity: 1.25, measured: i > 0 }));
   return trace;
 }
 
@@ -49,8 +54,8 @@ describe("GPU comparison replay foundation", () => {
 
   it("preallocates a complete effective schedule, clamps dt, and rejects overflow", () => {
     const trace = new ReplayTrace(2);
-    trace.append(0, 2, 960, 640, 1.2, 1, false, 1000, 1, false);
-    trace.append(3, 4, 640, 960, 1, 0.2, true, 800, 2, true);
+    trace.append(traceStep({ interval: 0, pixelRatio: 1.2, measured: false }));
+    trace.append(traceStep({ interval: 3, frame: 4, width: 640, height: 960, motion: 0.2, offline: true, limit: 800, intensity: 2 }));
     expect(trace).toHaveLength(2);
     expect(trace.dt[1]).toBe(Math.fround(LOOK.maxDt));
     expect(trace.interval[1]).toBe(3);
@@ -60,14 +65,14 @@ describe("GPU comparison replay foundation", () => {
     expect(trace.measured[1]).toBe(1);
     expect(trace.limit[1]).toBe(800);
     expect(trace.intensity[1]).toBe(2);
-    expect(() => trace.append(1 / 60, 2, 1, 1, 1, 1, false, 1, 1, true)).toThrow(/overflow/i);
+    expect(() => trace.append(traceStep({ width: 1, height: 1, limit: 1 }))).toThrow(/overflow/i);
     expect(trace.valid).toBe(false);
   });
 
   it("records identical Float32-effective dt for both backends while retaining callback intervals", () => {
     const trace = new ReplayTrace(1);
     const interval = 0.07793116454949989;
-    trace.append(interval, 2, 960, 640, 1, 1, false, 1000, 1, true);
+    trace.append(traceStep({ interval }));
     expect(trace.interval[0]).toBe(interval);
     expect(trace.dt[0]).toBe(Math.fround(interval));
     expect(trace.dt[0]).not.toBe(interval);
@@ -77,7 +82,7 @@ describe("GPU comparison replay foundation", () => {
     for (const bad of [0, -1, 0.5, NaN, Infinity, 2 ** 32]) {
       for (const [width, height] of [[bad, 640], [960, bad]]) {
         const trace = new ReplayTrace(1);
-        expect(() => trace.append(0.1, 2, width, height, 1, 1, false, 1000, 1, true)).toThrow(/dimensions/);
+        expect(() => trace.append(traceStep({ width, height }))).toThrow(/dimensions/);
         expect(trace.valid).toBe(false);
         expect(trace).toHaveLength(0);
       }
@@ -89,7 +94,7 @@ describe("GPU comparison replay foundation", () => {
     const first = new CpuReplay(0.2);
     const counts = new Uint32Array(480);
     for (let i = 0; i < 480; i++) {
-      trace.append(i === 0 ? 0 : 1 / 60, i < 240 ? 1 : 4, i < 120 ? 960 : 640, 640, 1, 0.2, i > 360, i < 120 ? 1000 : 800, 1.5, i >= 240);
+      trace.append(traceStep({ interval: i === 0 ? 0 : 1 / 60, frame: i < 240 ? 1 : 4, width: i < 120 ? 960 : 640, motion: 0.2, offline: i > 360, limit: i < 120 ? 1000 : 800, intensity: 1.5, measured: i >= 240 }));
       counts[i] = first.step(trace, i);
     }
     const second = new CpuReplay(0.2);
@@ -112,7 +117,7 @@ describe("GPU comparison replay foundation", () => {
     const cpu = new CpuReplay();
     let populated = false;
     for (let i = 0; i < 700; i++) {
-      trace.append(0.1, replayFrameIndex("drained", i / 10), 960, 640, 1, 1, false, 1000, 1, i >= 600);
+      trace.append(traceStep({ frame: replayFrameIndex("drained", i / 10), measured: i >= 600 }));
       const count = cpu.step(trace, i);
       if (i < 300 && count > 0) populated = true;
       if (i >= 600) expect(count).toBe(0);
@@ -123,7 +128,7 @@ describe("GPU comparison replay foundation", () => {
 
   it("rejects motion changes and invalid traces rather than silently replaying different physics", () => {
     const trace = new ReplayTrace(1);
-    trace.append(0.1, 2, 960, 640, 1, 0.2, false, 1000, 1, true);
+    trace.append(traceStep({ motion: 0.2 }));
     expect(() => new CpuReplay().step(trace, 0)).toThrow(/Motion changes/);
     trace.valid = false;
     expect(() => validateCpuTrace(trace)).toThrow(/invalid trace/);
@@ -132,9 +137,9 @@ describe("GPU comparison replay foundation", () => {
 
   it("weights measured post-step occupancy by simulation time and reports wall time separately", () => {
     const trace = new ReplayTrace(3);
-    trace.append(1, 2, 1, 1, 1, 1, false, 1000, 1, false);
-    trace.append(0.05, 2, 1, 1, 1, 1, false, 1000, 1, true);
-    trace.append(1, 2, 1, 1, 1, 1, false, 1000, 1, true);
+    trace.append(traceStep({ interval: 1, width: 1, height: 1, measured: false }));
+    trace.append(traceStep({ interval: 0.05, width: 1, height: 1 }));
+    trace.append(traceStep({ interval: 1, width: 1, height: 1 }));
     const stats = summarizeOccupancy(trace, new Uint32Array([999, 10, 20]));
     expect(stats.min).toBe(10);
     expect(stats.max).toBe(20);
@@ -233,7 +238,7 @@ describe("GPU comparison replay foundation", () => {
     const trace = new ReplayTrace(400);
     const counts = new Uint32Array(400), perSlot = new Uint32Array(400 * 32);
     for (let i = 0; i < 400; i++) {
-      trace.append(i === 0 ? 0 : 0.05, i <= 150 ? 2 : 4, 960, 640, 1, 1, false, 1000, 1, i >= 50);
+      trace.append(traceStep({ interval: i === 0 ? 0 : 0.05, frame: i <= 150 ? 2 : 4, measured: i >= 50 }));
       counts[i] = i < 150 ? 100 : 40;
       perSlot[i * 32 + 3] = counts[i];
     }
@@ -251,7 +256,7 @@ describe("GPU comparison replay foundation", () => {
     const trace = new ReplayTrace(858);
     const counts = new Uint32Array(858), perSlot = new Uint32Array(858 * 32);
     for (let i = 0; i < 858; i++) {
-      trace.append(0.07, 2, 960, 640, 1, 1, false, 1000, 1, true);
+      trace.append(traceStep({ interval: 0.07 }));
       counts[i] = i < 72 ? 100 : 200; // steps 0–71 cover 0–5.04 s
       perSlot[i * 32] = counts[i];
     }
@@ -308,7 +313,7 @@ describe("budget schedules", () => {
   it("lists the decisions a trace applied with their callbacks and step start times", () => {
     const trace = new ReplayTrace(5);
     for (const [interval, limit, intensity] of [[0, 10000, 1], [1 / 30, 10000, 1], [1 / 30, 8000, 1.1], [1 / 30, 8000, 1.1], [1 / 30, 8000, 1.2]]) {
-      trace.append(interval, 2, 960, 640, 1, 1, false, limit, intensity, true);
+      trace.append(traceStep({ interval, limit, intensity }));
     }
     const step = Math.fround(1 / 30);
     expect(effectiveDecisions(trace)).toEqual([
@@ -324,8 +329,8 @@ describe("occupancy parity gate", () => {
   /** `seconds` of measured 0.1 s steps after one unmeasured zero callback. */
   function steadyTrace(seconds: number) {
     const trace = new ReplayTrace(seconds * 10 + 1);
-    trace.append(0, 2, 960, 640, 1, 1, false, REPLAY_CAPACITY, 1, false);
-    for (let k = 0; k < seconds * 10; k++) trace.append(0.1, 2, 960, 640, 1, 1, false, REPLAY_CAPACITY, 1, true);
+    trace.append(traceStep({ interval: 0, limit: REPLAY_CAPACITY, measured: false }));
+    for (let k = 0; k < seconds * 10; k++) trace.append(traceStep({ limit: REPLAY_CAPACITY }));
     return trace;
   }
   /** Constant per-callback totals, all in slot 0 unless `slots` spreads them. */
