@@ -45,6 +45,8 @@ export class GpuParticles {
   private counting = false;
   private countBuffer: WebGLBuffer | null = null;
   private countSync: WebGLSync | null = null;
+  // The readback in flight describes a state since forgotten: it is still read, then ignored.
+  private countStale = false;
   private countHorizon = 0;
   private stepsSinceCount = 0;
   private readonly countOut = new Uint32Array(4);
@@ -111,7 +113,8 @@ export class GpuParticles {
   /**
    * Whether to read the live count back. Off by default: in Chrome reading the buffer waits for the GPU
    * process, which took 2–13 ms per readback on a UHD 620 laptop. Turning it on forgets any earlier count,
-   * so the next one describes a step from now on, and asks for it on the next step.
+   * so the next one describes a step from now on, and asks for it on the next step, or once a readback
+   * still in flight has arrived.
    */
   get countingLive(): boolean { return this.counting; }
   set countingLive(on: boolean) {
@@ -120,9 +123,12 @@ export class GpuParticles {
     this.forgetLiveCount();
   }
 
-  /** Drops the current count and any readback in flight; while counting, asks again on the next step. */
+  /**
+   * Drops the current count and ignores any readback in flight; while counting, asks again on the next
+   * step, or on the step that readback arrives.
+   */
   forgetLiveCount(): void {
-    this.dropCount();
+    this.forgetReadback();
     this.live = null;
     this.stepsSinceCount = GPU_COUNT_EVERY - 1;
   }
@@ -144,9 +150,9 @@ export class GpuParticles {
     }
     if (this.horizon === 0) {
       // Nothing is alive and nothing is born: no pass to run, nothing for the drawer to read. A
-      // readback still in flight describes an earlier state, so it is dropped. Without counting nothing
+      // readback still in flight describes an earlier state, so it is ignored. Without counting nothing
       // would replace the 0 once the river refills, so it is reported only while counting.
-      this.dropCount();
+      this.forgetReadback();
       this.live = this.counting ? 0 : null;
       this.hue = fract(this.hue + LOOK.hueRotate * dt);
       return;
@@ -210,17 +216,26 @@ export class GpuParticles {
 
   /**
    * Copies the free-slot total of the scan just run and fences it. Slots from the horizon up are dead
-   * in the scanned buffer, so live = horizon − free.
+   * in the scanned buffer, so live = horizon − free. Runs only once the previous readback was read
+   * (or failed), never over one in flight.
    */
   private requestCount(): void {
     const gl = this.gl;
+    // Fresh storage for each readback. At every fence Chrome copies a READ-usage buffer written since
+    // the last one aside for a fast read, but Chrome 159's getBufferSubData never reads that copy, so the
+    // next fence finds it unread and logs a performance warning. Re-specifying the buffer releases it.
+    // An open Chromium bug noted in its main branch (crbug.com/571218893): re-specifying while that
+    // fence's query is pending can let the copy land in reused memory; here the fence has signalled.
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.countBuffer);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     this.scan!.copyTotal(this.horizon, this.countBuffer!);
     this.countSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) as WebGLSync | null;
     this.countHorizon = this.horizon;
     this.stepsSinceCount = 0;
   }
 
-  /** Reads a fenced count once the GPU has written it; never waits. */
+  /** Reads a fenced count once the GPU has written it, ignoring a forgotten one; never waits. */
   private pollCount(): void {
     const sync = this.countSync;
     if (!sync) return;
@@ -234,13 +249,20 @@ export class GpuParticles {
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.countBuffer);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.countOut);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const stale = this.countStale;
     this.dropCount();
-    this.live = Math.max(0, this.countHorizon - this.countOut[0]);
+    if (!stale) this.live = Math.max(0, this.countHorizon - this.countOut[0]);
+  }
+
+  /** Marks a readback in flight as describing a forgotten state, to be read when it arrives and ignored. */
+  private forgetReadback(): void {
+    if (this.countSync) this.countStale = true;
   }
 
   private dropCount(): void {
     if (this.countSync) this.gl.deleteSync(this.countSync);
     this.countSync = null;
+    this.countStale = false;
   }
 
   /** Moves the horizon for this step, given the slot count below which any birth must land. */

@@ -19,6 +19,12 @@ function uniformCalls(calls: Call[], name: string, start = 0): unknown[][] {
   return values;
 }
 
+/** The live count's calls from `start` as letters: B re-specify, W write, F fence, R read, D release. */
+function readbackCalls(calls: Call[], start: number): string {
+  const letters: Record<string, string> = { bufferData: "B", readPixels: "W", fenceSync: "F", getBufferSubData: "R", deleteSync: "D" };
+  return calls.slice(start).map(([method]) => letters[method] ?? "").join("");
+}
+
 function inputs() {
   const streams = new StreamSet(1);
   streams.apply({ streams: [{ id: "one", width: 0.6, flow: 0.5, density: 0.5, turbulence: 0.5,
@@ -97,17 +103,23 @@ describe("GPU motion orchestration", () => {
       gpu.countingLive = true;
       gpu.step(0.1, streams, field, 1);
       expect(callsTo(calls, "readPixels")).toHaveLength(1);
-      // Turning it off drops the readback in flight and the count.
-      state.status = "ALREADY_SIGNALED";
+      // Turning it off drops the count; the readback in flight is still read once it arrives, then ignored.
       gpu.countingLive = false;
-      expect(callsTo(calls, "deleteSync")).toHaveLength(1);
+      expect(callsTo(calls, "deleteSync")).toEqual([]);
       gpu.step(0.1, streams, field, 1);
       expect(callsTo(calls, "getBufferSubData")).toEqual([]);
+      state.status = "ALREADY_SIGNALED";
+      state.free = 0;
+      gpu.step(0.1, streams, field, 1);
+      expect(callsTo(calls, "getBufferSubData")).toHaveLength(1);
+      expect(callsTo(calls, "deleteSync")).toHaveLength(1);
       expect(gpu.liveCount).toBeNull();
+      for (let i = 0; i < 3 * GPU_COUNT_EVERY; i++) gpu.step(0.1, streams, field, 1);
+      expect(callsTo(calls, "readPixels")).toHaveLength(1);
       gpu.dispose();
     });
 
-    it("forgets a count and the readback in flight, then asks again", () => {
+    it("forgets a count and asks again on the next step", () => {
       const { calls, gpu, state, streams, field } = counting();
       // The first readback goes out on the first step after counting starts.
       gpu.step(0.1, streams, field, 1);
@@ -115,13 +127,52 @@ describe("GPU motion orchestration", () => {
       state.free = 900;
       gpu.step(0.1, streams, field, 1);
       expect(gpu.liveCount).toBe(100);
-      for (let i = 0; i < GPU_COUNT_EVERY; i++) gpu.step(0.1, streams, field, 1);
-      state.status = "TIMEOUT_EXPIRED";
       const reads = callsTo(calls, "readPixels").length;
       gpu.forgetLiveCount();
       expect(gpu.liveCount).toBeNull();
       gpu.step(0.1, streams, field, 1);
       expect(callsTo(calls, "readPixels")).toHaveLength(reads + 1);
+      gpu.dispose();
+    });
+
+    it("reads a forgotten readback in flight and ignores it, then asks again on the step it arrives", () => {
+      const { calls, gpu, state, streams, field } = counting();
+      gpu.step(0.1, streams, field, 1);
+      gpu.forgetLiveCount();
+      // Not overwritten while in flight: Chrome would warn, and re-specifying it could race its shadow copy.
+      for (let i = 0; i < GPU_COUNT_EVERY + 2; i++) gpu.step(0.1, streams, field, 1);
+      expect(callsTo(calls, "readPixels")).toHaveLength(1);
+      expect(callsTo(calls, "deleteSync")).toEqual([]);
+      state.status = "ALREADY_SIGNALED";
+      state.free = 900;
+      const start = calls.length;
+      gpu.step(0.1, streams, field, 1);
+      const step = calls.slice(start).map(([method]) => method);
+      // Read first, then the next readback goes out in the same step.
+      expect(step.indexOf("getBufferSubData")).toBeLessThan(step.indexOf("readPixels"));
+      expect(callsTo(calls, "readPixels")).toHaveLength(2);
+      expect(gpu.liveCount).toBeNull();
+      state.free = 700;
+      gpu.step(0.1, streams, field, 1);
+      expect(gpu.liveCount).toBe(300);
+      gpu.dispose();
+    });
+
+    it("gives every readback fresh storage, never while one is in flight", () => {
+      const { calls, gpu, state, streams, field } = counting();
+      const setup = calls.length;
+      for (let i = 0; i < 6 * GPU_COUNT_EVERY; i++) {
+        // Arrives every third step; forgotten now and then, as after a budget drop.
+        state.status = i % 3 === 2 ? "ALREADY_SIGNALED" : "TIMEOUT_EXPIRED";
+        if (i % 20 === 7) gpu.forgetLiveCount();
+        gpu.step(0.1, streams, field, 1);
+      }
+      const sequence = readbackCalls(calls, setup);
+      // One at a time: re-specified, written and fenced, then read and released before the next.
+      expect(sequence).toMatch(/^(BWFRD)+(BWF)?$/);
+      expect(sequence.split("B").length - 1).toBeGreaterThanOrEqual(6);
+      const respecified = callsTo(calls.slice(setup), "bufferData");
+      expect(respecified).toEqual(Array(respecified.length).fill(["PIXEL_PACK_BUFFER", 16, "STREAM_READ"]));
       gpu.dispose();
     });
 
@@ -197,18 +248,20 @@ describe("GPU motion orchestration", () => {
       gpu.dispose();
     });
 
-        it("is zero once the horizon is empty, dropping a readback of the earlier state", () => {
+        it("is zero once the horizon is empty, ignoring a readback of the earlier state", () => {
       const { calls, gpu, state, streams, field } = counting(100);
       gpu.limit = 0;
       let steps = 0;
       while (gpu.activeSlots > 0 && steps++ < 1000) gpu.step(0.1, streams, field, 1);
       expect(gpu.activeSlots).toBe(0);
       expect(gpu.liveCount).toBe(0);
-      expect(callsTo(calls, "deleteSync")).toHaveLength(callsTo(calls, "fenceSync").length);
-      // A stale result can no longer arrive.
+      expect(callsTo(calls, "fenceSync")).toHaveLength(1);
+      // The earlier state's result arrives, is read and is ignored.
       state.status = "ALREADY_SIGNALED";
       state.free = 0;
       gpu.step(0.1, streams, field, 1);
+      expect(callsTo(calls, "getBufferSubData")).toHaveLength(1);
+      expect(callsTo(calls, "deleteSync")).toHaveLength(1);
       expect(gpu.liveCount).toBe(0);
       gpu.dispose();
     });
