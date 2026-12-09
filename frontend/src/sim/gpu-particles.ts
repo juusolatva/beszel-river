@@ -224,8 +224,8 @@ export class GpuParticles {
     // Fresh storage for each readback. At every fence Chrome copies a READ-usage buffer written since
     // the last one aside for a fast read, but Chrome 159's getBufferSubData never reads that copy, so the
     // next fence finds it unread and logs a performance warning. Re-specifying the buffer releases it.
-    // A TODO in Chromium's main branch (crbug.com/571218893) says re-specifying while that fence's query
-    // is pending can let the copy land in reused memory; here the fence has signalled, so it is not.
+    // An open Chromium bug noted in its main branch (crbug.com/571218893): re-specifying while that
+    // fence's query is pending can let the copy land in reused memory; here the fence has signalled.
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.countBuffer);
     gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
