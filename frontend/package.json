@@ -14,7 +14,7 @@
   "devDependencies": {
     "@beszel-river/shared": "*",
     "@vitest/coverage-v8": "5.0.5",
-    "vite": "8.3.4",
+    "vite": "8.3.8",
     "vitest": "5.0.5"
   }
 }
