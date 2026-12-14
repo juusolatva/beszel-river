@@ -111,6 +111,11 @@ export interface Config {
   cpu: boolean;
   /** Shows the debug panel. `?debug` enables. */
   debug: boolean;
+  /**
+   * Drawing resolution as a fraction of the capped device pixel ratio, 0.25–1. `?scale=N` lowers it, to check
+   * whether drawing is what limits a device; particles keep their size on screen.
+   */
+  scale: number;
 }
 
 export function readConfig(search: string, matches: (mediaQuery: string) => boolean): Config {
@@ -119,6 +124,9 @@ export function readConfig(search: string, matches: (mediaQuery: string) => bool
     const value = Number.parseInt(params.get(name) ?? "", 10);
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
+  // The whole value must be a number: `?scale=0.5x` falls back rather than drawing at half resolution.
+  const scaleParam = params.get("scale")?.trim();
+  const scale = scaleParam ? Number(scaleParam) : Number.NaN;
 
   const reducedMotion = matches("(prefers-reduced-motion: reduce)");
   const budget = matches("(pointer: coarse)") ? 8000 : MAX_PARTICLES;
@@ -133,5 +141,6 @@ export function readConfig(search: string, matches: (mediaQuery: string) => bool
     seed: int("seed", crypto.getRandomValues(new Uint32Array(1))[0] >>> 1, 0, 2 ** 31),
     debug: params.has("debug"),
     cpu: params.has("cpu"),
+    scale: Number.isFinite(scale) ? Math.min(1, Math.max(0.25, scale)) : 1,
   };
 }
