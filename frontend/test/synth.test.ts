@@ -114,7 +114,7 @@ describe("output safety", () => {
   });
 
   it("length is round(length * sampleRate)", () => {
-    expect(render(inst({ length: 0.123456 })).data.length).toBe(Math.round(0.123456 * SR));
+    expect(render(inst({ length: 0.123456 })).data).toHaveLength(Math.round(0.123456 * SR));
   });
 });
 
@@ -279,6 +279,11 @@ describe("loops", () => {
     expect(() => render(inst({ loop: { start: 0.1, end: 0.101 } }))).not.toThrow();
   });
 
+  it("rejects samples shorter than 0.01 s or longer than 20 s, before allocating them", () => {
+    for (const length of [0, 0.005, 20.5, Number.NaN]) expect(() => render(inst({ length }))).toThrow(/length .* must be 0.01..20 s/);
+    expect(render(inst({ length: 0.01 })).data).toHaveLength(Math.round(0.01 * SR));
+  });
+
   it("rejects invalid loops", () => {
     for (const loop of [{ start: 0.3, end: 0.3 }, { start: 0.4, end: 0.2 }, { start: 0.1, end: 0.9 }, { start: -0.1, end: 0.2 }]) {
       expect(() => render(inst({ loop }))).toThrow(/loop/);
@@ -313,7 +318,7 @@ describe("rendering", () => {
       length: 1,
     });
     const { data } = render(busy);
-    expect(data.length).toBe(SR);
+    expect(data).toHaveLength(SR);
     expect(data.every(Number.isFinite)).toBe(true);
   });
 });

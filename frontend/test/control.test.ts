@@ -34,7 +34,7 @@ class El {
 
 function fakeDocument() {
   const body = new El("body");
-  return { body, createElement: (tag: string) => new El(tag) };
+  return { body, createElement: (tag: string) => new El(tag), createElementNS: (_ns: string, tag: string) => new El(tag) };
 }
 
 /** A storage that holds strings, or throws on request. */
@@ -115,7 +115,11 @@ describe("mountSoundControl", () => {
     expect(button.attrs.get("aria-label")).toBe("Sound");
     expect(button.attrs.get("aria-pressed")).toBe("false");
     expect(button.attrs.get("aria-busy")).toBe("false");
-    expect(button.innerHTML).toContain("<svg");
+    const svg = button.children[0]!;
+    expect(svg.tag).toBe("svg");
+    expect(svg.attrs.get("aria-hidden")).toBe("true");
+    expect(svg.children.map((path) => path.attrs.get("class"))).toEqual(["s", "w", "x"]);
+    expect(button.innerHTML).toBe("");
     expect(slider.type).toBe("range");
     expect([slider.min, slider.max, slider.value]).toEqual(["0", "100", "60"]);
     expect(slider.attrs.get("aria-label")).toBe("Volume");
@@ -354,6 +358,38 @@ describe("mountSoundControl", () => {
     expect(pressed()).toBe("true");
   });
 
+  it("shows a scheduler failure, drops the sound, and starts afresh on the next press", async () => {
+    mount();
+    const { button, slider } = elements();
+    button.fire("click");
+    await settle();
+    (startSound.mock.calls[0]![0] as SoundOptions).onFailed!();
+    expect(sound.dispose).toHaveBeenCalledTimes(1);
+    expect(pressed()).toBe("false");
+    expect(slider.hidden).toBe(true);
+    expect(button.attrs.get("aria-label")).toBe("Sound unavailable, press to retry");
+    button.fire("click");
+    await settle();
+    expect(createContext).toHaveBeenCalledTimes(2);
+    expect(startSound).toHaveBeenCalledTimes(2);
+    expect(pressed()).toBe("true");
+    expect(button.attrs.get("aria-label")).toBe("Sound");
+  });
+
+  it("does not show a sound as on whose scheduler failed while it started", async () => {
+    startSound.mockImplementationOnce((options: SoundOptions) => {
+      options.onFailed!();
+      return Promise.resolve(sound);
+    });
+    mount();
+    const { button } = elements();
+    button.fire("click");
+    await settle();
+    expect(sound.dispose).toHaveBeenCalledTimes(1);
+    expect(pressed()).toBe("false");
+    expect(button.attrs.get("aria-label")).toBe("Sound unavailable, press to retry");
+  });
+
   describe("accessibility", () => {
     it("has a visually hidden live region that announces the state", async () => {
       mount();
@@ -399,8 +435,10 @@ describe("mountSoundControl", () => {
     it("draws the icon in the button's colour and handles forced colors, a 24 px slider and a pointer cursor", () => {
       mount();
       const { style, button } = elements();
-      expect(button.innerHTML).toContain("currentColor");
-      expect(button.innerHTML).not.toContain("#");
+      const svg = button.children[0]!;
+      expect(svg.attrs.get("stroke")).toBe("currentColor");
+      expect(style.textContent).toContain(".s{fill:currentColor}");
+      expect([...svg.attrs.values()].join(" ")).not.toContain("#");
       expect(style.textContent).toContain("@media(forced-colors:active)");
       expect(style.textContent).toContain("height:24px");
       expect(style.textContent).toContain("cursor:pointer");

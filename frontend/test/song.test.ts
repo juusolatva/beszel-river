@@ -119,7 +119,9 @@ describe("validateSong", () => {
     expect(errorsOf((s) => { inst(s).layers = []; })).toEqual(['instrument "pl": needs at least one layer']);
     expect(errorsOf((s) => { inst(s).layers = [{ wave: "tri" as never }]; })[0]).toMatch(/layer 0: unknown wave "tri"/);
     expect(errorsOf((s) => { inst(s).layers = [{ wave: "sine", level: 2, pulseWidth: 1, octave: 0.5, detune: NaN }]; })).toHaveLength(4);
-    expect(errorsOf((s) => { inst(s).length = 0; })[0]).toMatch(/length must be > 0/);
+    expect(errorsOf((s) => { inst(s).length = 0; })[0]).toMatch(/length must be 0.01..20 s/);
+    expect(errorsOf((s) => { inst(s).length = 0.001; })[0]).toMatch(/length must be 0.01..20 s/);
+    expect(errorsOf((s) => { inst(s).length = 21; })[0]).toMatch(/length must be 0.01..20 s/);
     expect(errorsOf((s) => { inst(s).loop = { start: 0.5, end: 0.5 }; })[0]).toMatch(/loop/);
     expect(errorsOf((s) => { inst(s).loop = { start: 0.2, end: 1.5 }; })[0]).toMatch(/loop/);
     expect(errorsOf((s) => { inst(s).loop = { start: 0.2, end: 0.8 }; })).toEqual([]);
@@ -204,7 +206,45 @@ describe("validateSong loop start and note.at", () => {
     const errors = errorsOf((s) => { s.instruments.pl!.loop = { start: 0, end: 0.5 }; });
     expect(errors.some((e) => e.includes('"pl"') && e.includes("0.01"))).toBe(true);
     expect(errorsOf((s) => { s.instruments.pl!.loop = { start: 0.005, end: 0.5 }; }).length).toBeGreaterThan(0);
-    expect(errorsOf((s) => { s.instruments.pl!.loop = { start: 0.01, end: 0.5 }; })).toEqual([]);
+    expect(errorsOf((s) => {
+      s.instruments.pl!.amp = { attack: 0.005, decay: 0.005, sustain: 0.5, release: 0.1 };
+      s.instruments.pl!.loop = { start: 0.01, end: 0.5 };
+    })).toEqual([]);
+  });
+
+  it("rejects loops that start before the amp, filter or pitch envelope settles", () => {
+    const loopAt = (start: number) => (s: Song) => { s.instruments.pl!.loop = { start, end: 0.9 }; };
+    // amp attack + decay is 0.11 s
+    expect(errorsOf(loopAt(0.1))).toContain('instrument "pl": loop start must be >= 0.11 s, after its envelopes reach sustain');
+    expect(errorsOf(loopAt(0.11))).toEqual([]);
+    const withFilter = (s: Song) => {
+      loopAt(0.3)(s);
+      s.instruments.pl!.filter = { type: "lowpass", cutoff: 500, envelopeOctaves: 1, envelope: { attack: 0.2, decay: 0.2, sustain: 0.5, release: 0.1 } };
+    };
+    expect(errorsOf(withFilter).some((e) => e.includes(">= 0.4 s"))).toBe(true);
+    // a filter envelope with no depth does not move the cutoff
+    expect(errorsOf((s) => { withFilter(s); s.instruments.pl!.filter!.envelopeOctaves = 0; })).toEqual([]);
+    expect(errorsOf((s) => { loopAt(0.3)(s); s.instruments.pl!.pitch = { semitones: 5, time: 0.1 }; }).some((e) => e.includes(">= 0.5 s"))).toBe(true);
+  });
+
+  it("caps the tempo, the grid and the total length of the samples", () => {
+    expect(errorsOf((s) => { s.tempo = 301; })).toEqual(["tempo must be at most 300"]);
+    expect(errorsOf((s) => { s.tempo = 300; })).toEqual([]);
+    expect(errorsOf((s) => { s.stepsPerBeat = 17; })).toEqual(["stepsPerBeat must be at most 16"]);
+    const many = (s: Song) => {
+      for (let i = 0; i < 7; i++) s.instruments[`i${i}`] = { layers: [{ wave: "sine" }], amp: s.instruments.pl!.amp, length: 18 };
+    };
+    expect(errorsOf(many)).toEqual(["instruments: 127 s of samples in all, more than 120 s"]);
+    // a highBase instrument counts twice
+    expect(errorsOf((s) => { s.instruments.pl!.length = 20; s.instruments.pl!.highBase = "C6"; for (let i = 0; i < 5; i++) s.instruments[`i${i}`] = { layers: [{ wave: "sine" }], amp: s.instruments.pl!.amp, length: 17 }; })).toEqual(["instruments: 125 s of samples in all, more than 120 s"]);
+  });
+
+  it("keeps pitches within MIDI 0..127", () => {
+    expect(errorsOf((s) => { s.phrases.a!.notes[0]!.pitch = "G9"; })).toEqual([]);
+    expect(errorsOf((s) => { s.phrases.a!.notes[0]!.pitch = "G#9"; })[0]).toMatch(/outside MIDI 0..127/);
+    expect(errorsOf((s) => { s.phrases.a!.notes[0]!.pitch = { degree: 1, octave: 10 }; })[0]).toMatch(/octave must be an integer -1..9/);
+    expect(errorsOf((s) => { s.phrases.a!.notes[0]!.pitch = { degree: 1, octave: -2 }; })[0]).toMatch(/octave must be an integer -1..9/);
+    expect(errorsOf((s) => { s.phrases.a!.notes[0]!.pitch = { degree: 1, octave: 4, shift: 13 }; })[0]).toMatch(/shift must be -12..12/);
   });
 
   it("rejects a fractional note.at", () => {

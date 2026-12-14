@@ -1,7 +1,7 @@
 import { LOOK } from "../config";
 import { FILAMENTS, type StreamSet, type StreamSlot } from "../sim/streams";
 import { clamp, ease, lerp } from "../util/math";
-import { MAX_DELAY_FEEDBACK, type Binding, type Condition, type Song, type SourceName } from "./song";
+import { MAX_DELAY_FEEDBACK, MAX_TEMPO, MAX_TRANSPOSE, type Binding, type Condition, type Song, type SourceName } from "./song";
 
 /** Every source a song can bind to or test, in the order of `SourceName`. */
 export const SOURCE_NAMES: readonly SourceName[] = ["flow", "density", "turbulence", "heat", "pulse", "life", "offline", "lane0", "lane1", "lane2", "lane3", "lane4", "lane5"];
@@ -131,7 +131,8 @@ function accumulate(sums: Sums, slot: StreamSlot, w: number): void {
 /** Weighted means with live streams; without them the means stay as held, and `pulse` and `life` drop to 0. */
 function writeSources(values: Record<SourceName, number>, sums: Sums): void {
   const { total } = sums;
-  if (!(total >= MIN_WEIGHT)) {
+  // NaN (a NaN presence or vitality) counts as no live streams, so it never reaches the means.
+  if (Number.isNaN(total) || total < MIN_WEIGHT) {
     values.pulse = 0;
     values.life = 0;
     return;
@@ -199,8 +200,8 @@ export function applyBindings(song: Song, values: Record<SourceName, number>): T
     if (typeof target === "string") targets[target] = value;
     else if (targets.parts[target.part]) targets.parts[target.part][target.param] = value;
   }
-  targets.tempo = Math.max(1, finite(targets.tempo, song.tempo));
-  targets.transpose = Math.round(finite(targets.transpose, 0));
+  targets.tempo = clamp(finite(targets.tempo, song.tempo), 1, MAX_TEMPO);
+  targets.transpose = clamp(Math.round(finite(targets.transpose, 0)), -MAX_TRANSPOSE, MAX_TRANSPOSE);
   targets.masterCutoff = clamp(finite(targets.masterCutoff, 20000), 20, 20000);
   targets.delayFeedback = clamp(finite(targets.delayFeedback, 0), 0, MAX_DELAY_FEEDBACK);
   for (const [name, part] of Object.entries(targets.parts)) {
@@ -217,7 +218,8 @@ export function applyBindings(song: Song, values: Record<SourceName, number>): T
 export function conditionHolds(condition: Condition | undefined, values: Record<SourceName, number>): boolean {
   if (!condition) return true;
   const value = values[condition.source];
-  if (condition.above !== undefined && !(value > condition.above)) return false;
-  if (condition.below !== undefined && !(value < condition.below)) return false;
-  return true;
+  // A NaN source fails any bound, as the comparisons do.
+  if (Number.isNaN(value)) return condition.above === undefined && condition.below === undefined;
+  if (condition.above !== undefined && value <= condition.above) return false;
+  return condition.below === undefined || value < condition.below;
 }

@@ -27,12 +27,30 @@ const CSS =
   "#sound button:hover,#sound [aria-pressed=true]{opacity:1}" +
   "#sound button:focus-visible{outline:2px solid #ddd;outline-offset:2px}" +
   "#sound input{width:90px;height:24px;accent-color:#bbb;cursor:pointer}" +
-  "[aria-pressed=true] .x,[aria-pressed=false] .w{display:none}" +
+  "[aria-pressed=true] .x,[aria-pressed=false] .w{display:none}#sound .s{fill:currentColor}" +
   ".v{position:absolute;width:1px;height:1px;clip-path:inset(50%)}" +
   "@media(forced-colors:active){#sound button{opacity:1;background:ButtonFace}}";
-const ICON =
-  '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
-  '<path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path class="w" d="M16 9a4 4 0 010 6M18.5 6.5a8 8 0 010 11"/><path class="x" d="M17 9l5 6M22 9l-5 6"/></svg>';
+const SVG = "http://www.w3.org/2000/svg";
+/** The speaker, its waves (`.w`) and its cross (`.x`), as [class, path] pairs. */
+const ICON_PATHS: readonly (readonly [string, string])[] = [
+  ["s", "M4 9v6h4l5 4V5L8 9z"],
+  ["w", "M16 9a4 4 0 010 6M18.5 6.5a8 8 0 010 11"],
+  ["x", "M17 9l5 6M22 9l-5 6"],
+];
+
+/** Built with DOM calls rather than markup, so no HTML string is ever parsed into the page. */
+function speakerIcon(doc: Document): SVGSVGElement {
+  const svg = doc.createElementNS(SVG, "svg");
+  const attributes: Record<string, string> = { viewBox: "0 0 24 24", width: "24", height: "24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "aria-hidden": "true" };
+  for (const [name, value] of Object.entries(attributes)) svg.setAttribute(name, value);
+  for (const [name, d] of ICON_PATHS) {
+    const path = doc.createElementNS(SVG, "path");
+    path.setAttribute("class", name);
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}
 
 const ignore = (): void => undefined;
 
@@ -52,7 +70,7 @@ export function mountSoundControl(options: SoundControlOptions): void {
   wrap.id = "sound";
   style.textContent = CSS;
   button.type = "button";
-  button.innerHTML = ICON;
+  button.append(speakerIcon(doc));
   slider.type = "range";
   slider.min = "0";
   slider.max = "100";
@@ -86,8 +104,46 @@ export function mountSoundControl(options: SoundControlOptions): void {
     slider.hidden = !on;
     // Only a change is spoken: setting the same text again would not be announced anyway, and an unstarted
     // control stays silent.
-    const message = failed ? FAILED_LABEL : started ? (on ? "Sound on" : "Sound off") : "";
+    const message = statusMessage(on);
     if (status.textContent !== message) status.textContent = message;
+  };
+  const statusMessage = (on: boolean): string => {
+    if (failed) return FAILED_LABEL;
+    if (!started) return "";
+    return on ? "Sound on" : "Sound off";
+  };
+
+  // Loads the engine and starts it; after each await, a press that cancelled in the meantime wins.
+  const launch = async (context: AudioContext): Promise<void> => {
+    const live = await load();
+    if (!wanted) return void context.close().catch(ignore);
+    muted = false;
+    const sound = await live.startSound({
+      ctx: context,
+      streams: options.streams,
+      aspect: options.aspect,
+      seed: options.seed,
+      volume: gain(),
+      // A press that cancels while the samples render stops the work.
+      shouldContinue: () => wanted,
+      // The browser refused to resume without a gesture: show sound as off; the next press resumes.
+      onSuspended: () => {
+        muted = true;
+        render();
+      },
+      // The scheduler stopped on an error: show the failure; the next press starts afresh.
+      onFailed: () => {
+        started = false;
+        failed = true;
+        void handle?.dispose();
+        handle = undefined;
+        render();
+      },
+    });
+    // Cancelled meanwhile, or the scheduler already failed on its first tick (`onFailed` showed it).
+    if (!wanted || failed) return void sound.dispose();
+    handle = sound;
+    started = true;
   };
 
   const start = (): void => {
@@ -100,26 +156,7 @@ export function mountSoundControl(options: SoundControlOptions): void {
         // Created and resumed before the first await, inside the click handler, so the autoplay policy allows it.
         ctx = options.createContext ? options.createContext() : new AudioContext({ latencyHint: "playback" });
         void ctx.resume().catch(ignore);
-        const live = await load();
-        if (!wanted) return void ctx.close().catch(ignore);
-        muted = false;
-        const sound = await live.startSound({
-          ctx,
-          streams: options.streams,
-          aspect: options.aspect,
-          seed: options.seed,
-          volume: gain(),
-          // A press that cancels while the samples render stops the work.
-          shouldContinue: () => wanted,
-          // The browser refused to resume without a gesture: show sound as off; the next press resumes.
-          onSuspended: () => {
-            muted = true;
-            render();
-          },
-        });
-        if (!wanted) return void sound.dispose();
-        handle = sound;
-        started = true;
+        await launch(ctx);
       } catch (error) {
         // A start the visitor cancelled is not a failure; only one still wanted is.
         if (wanted) console.warn("Sound could not start", error);

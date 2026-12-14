@@ -29,8 +29,9 @@ export const placeholder: Song = {
         envelopeOctaves: 1.5,
         envelope: { attack: 1, decay: 1.5, sustain: 0.3, release: 1 },
       },
-      length: 4,
-      loop: { start: 1.5, end: 3.5 },
+      // The loop starts once the filter envelope has settled (attack + decay, 2.5 s), so it holds the sustain.
+      length: 4.6,
+      loop: { start: 2.6, end: 4.6 },
       base: "D3",
       gain: 0.5,
     },

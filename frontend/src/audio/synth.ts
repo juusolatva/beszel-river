@@ -3,7 +3,7 @@
  * sound is turned on. No Web Audio API is used, so everything here runs and is tested in Node.
  */
 import type { Envelope, FilterSpec, Instrument, OscillatorLayer, PitchEnvelope } from "./song";
-import { noteNumber } from "./song";
+import { MAX_SAMPLE_SECONDS, MIN_LOOP_START, MIN_SAMPLE_SECONDS, noteNumber } from "./song";
 import type { Random } from "../util/math";
 
 export interface RenderedSample {
@@ -32,8 +32,8 @@ function midiFrequency(note: number): number {
 
 /** Shortest one-shot release, seconds, so a sample always ends at 0 without a click. */
 const MIN_RELEASE = 0.002;
-/** Loops must start this late, seconds, so there is audio before them for the crossfade. */
-export const MIN_LOOP_START = 0.01;
+/** Loops must start this late, seconds, so there is audio before them for the crossfade (defined with the song format). */
+export { MIN_LOOP_START };
 /** Rendered peaks above this are scaled down to it. */
 const PEAK_LIMIT = 0.98;
 /** Highest per-sample phase increment, so PolyBLEP's two-sample residual never overlaps itself. */
@@ -143,7 +143,7 @@ function createVoices(instrument: Instrument, baseNote: number): Voice[] {
 class StateVariableFilter {
   private ic1 = 0;
   private ic2 = 0;
-  private k: number;
+  private readonly k: number;
   private a1 = 0;
   private a2 = 0;
   private a3 = 0;
@@ -321,6 +321,10 @@ function limitPeak(data: Float32Array, peak: number): void {
 }
 
 function renderAt(instrument: Instrument, baseName: string, sampleRate: number, random: Random): RenderedSample {
+  const validLength = instrument.length >= MIN_SAMPLE_SECONDS && instrument.length <= MAX_SAMPLE_SECONDS;
+  if (!validLength) {
+    throw new Error(`length ${instrument.length} s must be ${MIN_SAMPLE_SECONDS}..${MAX_SAMPLE_SECONDS} s`);
+  }
   const length = Math.round(instrument.length * sampleRate);
   const baseNote = noteNumber(baseName);
   const loop = loopRegion(instrument, length, sampleRate);

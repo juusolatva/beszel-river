@@ -33,6 +33,7 @@ describe("startSound", () => {
   let ctx: FakeContext;
   let doc: ReturnType<typeof fakeDocument>;
   let onSuspended: Mock<() => void>;
+  let onFailed: Mock<() => void>;
   let reads: ReturnType<typeof vi.spyOn>;
   let handle: SoundHandle;
 
@@ -42,7 +43,7 @@ describe("startSound", () => {
   /** Starts the sound; the instruments render one per timer turn, so the fake timers are run along. */
   async function begin(extra: Partial<SoundOptions> = {}): Promise<SoundHandle> {
     let done = false;
-    const started = startSound({ ctx: ctx as unknown as AudioContext, streams: new StreamSet(1), aspect: () => 1.6, seed: 7, volume: 0.5, onSuspended, document: doc as never, ...extra }).finally(() => (done = true));
+    const started = startSound({ ctx: ctx as unknown as AudioContext, streams: new StreamSet(1), aspect: () => 1.6, seed: 7, volume: 0.5, onSuspended, onFailed, document: doc as never, ...extra }).finally(() => (done = true));
     // Swallowed here so a rejection is the caller's, not an unhandled one.
     started.catch(() => undefined);
     for (let i = 0; i < 50 && !done; i++) await vi.advanceTimersByTimeAsync(1);
@@ -59,6 +60,7 @@ describe("startSound", () => {
     ctx = new FakeContext();
     doc = fakeDocument();
     onSuspended = vi.fn<() => void>();
+    onFailed = vi.fn<() => void>();
     reads = vi.spyOn(ModulationReader.prototype, "read");
   });
 
@@ -108,6 +110,28 @@ describe("startSound", () => {
     ctx.state = "running";
     await vi.advanceTimersByTimeAsync(TICK_MS * 5);
     expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("restarts the loop when the browser or system resumes the context by itself", async () => {
+    await start();
+    ctx.setState("suspended");
+    await vi.advanceTimersByTimeAsync(TICK_MS * 3);
+    const idle = reads.mock.calls.length;
+    expect(vi.getTimerCount()).toBe(0);
+    ctx.setState("running");
+    expect(reads).toHaveBeenCalledTimes(idle + 1);
+    await vi.advanceTimersByTimeAsync(TICK_MS * 2);
+    expect(reads).toHaveBeenCalledTimes(idle + 3);
+  });
+
+  it("stays idle when the context runs again while muted", async () => {
+    const sound = await start();
+    void sound.mute(true);
+    await vi.advanceTimersByTimeAsync(300);
+    const idle = reads.mock.calls.length;
+    ctx.setState("running");
+    await vi.advanceTimersByTimeAsync(TICK_MS * 3);
+    expect(reads).toHaveBeenCalledTimes(idle);
   });
 
   it("restarts the loop, resynced, after a resume", async () => {
@@ -232,6 +256,26 @@ describe("startSound", () => {
       expect(onSuspended).toHaveBeenCalledTimes(1);
     });
 
+    it("after a refused resume, stays off until unmuted, even when the tab is shown again", async () => {
+      const sound = await start();
+      doc.set("hidden");
+      await vi.advanceTimersByTimeAsync(200);
+      ctx.resumeOutcome = "reject";
+      doc.set("visible");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSuspended).toHaveBeenCalledTimes(1);
+      ctx.resumeOutcome = "running";
+      const resumed = ctx.resumes;
+      doc.set("hidden");
+      await vi.advanceTimersByTimeAsync(200);
+      doc.set("visible");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.resumes).toBe(resumed);
+      await sound.mute(false);
+      expect(ctx.resumes).toBe(resumed + 1);
+      expect(ctx.state).toBe("running");
+    });
+
     it("calls onSuspended when the resume leaves the context suspended", async () => {
       await start();
       doc.set("hidden");
@@ -286,6 +330,7 @@ describe("startSound", () => {
       await sound.dispose();
       expect(ctx.closes).toBe(1);
       expect(doc.listeners.size).toBe(0);
+      expect(ctx.stateListenerCount).toBe(0);
       expect(ctx.sources.every((s) => s.disconnects > 0)).toBe(true);
       const count = reads.mock.calls.length;
       await vi.advanceTimersByTimeAsync(1000);
@@ -315,6 +360,7 @@ describe("startSound", () => {
     });
     await vi.advanceTimersByTimeAsync(TICK_MS * 5);
     expect(error).toHaveBeenCalledTimes(1);
+    expect(onFailed).toHaveBeenCalledTimes(1);
     expect(reads).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
     expect(ctx.closes).toBe(0);

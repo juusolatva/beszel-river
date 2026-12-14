@@ -172,6 +172,27 @@ describe("SoundEngine scheduling", () => {
     expect(ctx.sources[0]!.buffer).toBe(ctx.buffers[0]);
   });
 
+  it("clamps notes to MIDI 0..127, so the playback rate stays finite", () => {
+    const { ctx, engine } = build([note(0, "C4")]);
+    engine.start(0);
+    // Straight through play(): a note far out of range, as a transposed degree could give.
+    const play = (engine as unknown as { play(e: object): void }).play.bind(engine);
+    for (const midi of [400, -50]) {
+      play({ time: 0, part: "lead", instrument: "blip", note: midi, velocity: 0.5, duration: 0.1, send: 0, pan: 0 });
+    }
+    const rates = ctx.sources.map((s) => s.playbackRate.of("setValueAtTime")[0]![0]!);
+    expect(rates[0]).toBeCloseTo(2 ** ((127 - 60) / 12));
+    expect(rates[1]).toBeCloseTo(2 ** ((0 - 60) / 12));
+    expect(rates.every(Number.isFinite)).toBe(true);
+  });
+
+  it("drops a note that is not a number instead of throwing", () => {
+    const { ctx, engine } = build([]);
+    const play = (engine as unknown as { play(e: object): void }).play.bind(engine);
+    expect(() => play({ time: 0, part: "lead", instrument: "blip", note: Number.NaN, velocity: 0.5, duration: 0.1, send: 0, pan: 0 })).not.toThrow();
+    expect(ctx.sources).toHaveLength(0);
+  });
+
   it("routes a note through gain and pan to its bus, and to the delay when it sends", () => {
     const { ctx, engine } = build([note(0, "C4", { velocity: 0.5, pan: -0.5, send: 0.4 })]);
     engine.start(0);
@@ -306,8 +327,26 @@ describe("SoundEngine voices", () => {
     const fade = (first.connections[0] as FakeGain).gain.of("setTargetAtTime");
     // its own release comes later (the last call is the scheduled release); the steal fades from the new note's time
     expect(fade.some((call) => call[1] === 0 && call[0] === 0 && call[2] < 0.01)).toBe(true);
+    // Its own later automation is cancelled from the steal on, so the fade is not interrupted.
+    expect((first.connections[0] as FakeGain).gain.of("cancelScheduledValues")).toEqual([[0]]);
     expect(first.stoppedAt).toBeCloseTo(0.01);
     expect(ctx.sources.slice(1).every((s) => (s.stoppedAt ?? 0) > 1)).toBe(true);
+  });
+
+  it("holds the stolen voice's level where the browser can, instead of dropping its fade-in", () => {
+    const held: number[] = [];
+    const ctx = new FakeContext();
+    const original = ctx.createGain.bind(ctx);
+    ctx.createGain = () => {
+      const gain = original();
+      (gain.gain as unknown as { cancelAndHoldAtTime(t: number): void }).cancelAndHoldAtTime = (t: number) => void held.push(t);
+      return gain;
+    };
+    const engine = new SoundEngine(asContext(ctx), song([], {}, many(MAX_VOICES + 1)), rendered(), mulberry32(1));
+    engine.start(0);
+    engine.update(mod(), 0.1, 0);
+    expect(held).toEqual([0]);
+    expect(ctx.all<FakeGain>("gain").every((g) => g.gain.of("cancelScheduledValues").length === 0)).toBe(true);
   });
 
   it("never lengthens a stolen voice's own stop", () => {

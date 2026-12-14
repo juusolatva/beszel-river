@@ -205,34 +205,23 @@ export class SoundEngine {
     const sample = pickLoaded(this.loaded.get(event.instrument)!, event.note);
     const { ctx } = this;
     const time = event.time;
+    // A note the song cannot mean (NaN from bad data) is dropped rather than stopping the scheduler.
+    if (!Number.isFinite(event.note)) return;
     this.makeRoom(time);
 
-    const ratio = (note: number): number => 2 ** ((note - sample.baseNote) / 12);
-    const rate = ratio(event.note);
     const source = ctx.createBufferSource();
     source.buffer = sample.buffer;
-    const glideFrom = event.glideFrom !== undefined && event.glideTime !== undefined && event.glideTime > 0 ? ratio(event.glideFrom) : undefined;
-    source.playbackRate.setValueAtTime(glideFrom ?? rate, time);
-    if (glideFrom !== undefined) source.playbackRate.linearRampToValueAtTime(rate, time + event.glideTime!);
+    const { rate, glideFrom } = setRate(source.playbackRate, event, sample.baseNote);
 
     const gain = ctx.createGain();
     const peak = clamp(event.velocity, 0, 1);
     gain.gain.setValueAtTime(0, time);
     gain.gain.linearRampToValueAtTime(peak, time + FADE_IN);
 
-    let stop: number;
-    if (sample.loopStart !== undefined && sample.loopEnd !== undefined) {
-      source.loop = true;
-      source.loopStart = sample.loopStart;
-      source.loopEnd = sample.loopEnd;
-      const release = Math.max(0.001, instrument.amp.release);
-      const releaseAt = time + Math.max(event.duration, FADE_IN * 2);
-      gain.gain.setTargetAtTime(0, releaseAt, release / 3);
-      stop = releaseAt + release * 5;
-    } else {
-      // The slowest rate of a glide plays the longest.
-      stop = time + sample.buffer.duration / Math.min(rate, glideFrom ?? rate) + STOP_MARGIN;
-    }
+    const stop = isLooped(sample)
+      ? loopUntilRelease({ source, gain }, sample, time + Math.max(event.duration, FADE_IN * 2), instrument.amp.release)
+      : // The slowest rate of a glide plays the longest.
+        time + sample.buffer.duration / Math.min(rate, glideFrom ?? rate) + STOP_MARGIN;
 
     const panner = ctx.createStereoPanner();
     panner.pan.value = clamp(event.pan, -1, 1);
@@ -240,19 +229,22 @@ export class SoundEngine {
     gain.connect(panner);
     panner.connect(bus.gain);
     const nodes: AudioNode[] = [source, gain, panner];
-    if (this.delay && event.send > 0) {
-      const send = ctx.createGain();
-      send.gain.value = clamp(event.send, 0, 1);
-      panner.connect(send);
-      send.connect(bus.send);
-      nodes.push(send);
-    }
+    if (this.delay && event.send > 0) nodes.push(this.connectSend(panner, bus.send, event.send));
 
     const voice: Voice = { source, gain, nodes, start: time, stop };
     source.onended = () => this.release(voice);
     this.voices.add(voice);
     source.start(time);
     source.stop(stop);
+  }
+
+  /** A voice's own send to its part's send bus, at `level`. */
+  private connectSend(panner: AudioNode, partSend: AudioNode, level: number): AudioNode {
+    const send = this.ctx.createGain();
+    send.gain.value = clamp(level, 0, 1);
+    panner.connect(send);
+    send.connect(partSend);
+    return send;
   }
 
   /** Before a note starts at `time`: if `MAX_VOICES` are still sounding then, the oldest fades out and stops. */
@@ -269,7 +261,10 @@ export class SoundEngine {
     const end = Math.min(time + STEAL_FADE, oldest.stop);
     // An exponential approach starts from wherever the envelope has got to (`cancelAndHoldAtTime` is not in
     // Firefox); five time constants leave under 1 % of the level at the stop.
+    // Later automation (the fade-in ramp, a looped voice's release) would interrupt the fade, so it goes.
+    holdFrom(oldest.gain.gain, time);
     oldest.gain.gain.setTargetAtTime(0, time, STEAL_FADE / 5);
+    // Calling stop() again is allowed and replaces the earlier time; a stolen looped voice would otherwise loop on.
     oldest.source.stop(end);
     oldest.stop = end;
     this.voices.delete(oldest);
@@ -283,7 +278,8 @@ export class SoundEngine {
 
   /** Stops every voice and takes the graph apart. The engine is not used afterwards. */
   dispose(): void {
-    for (const voice of [...this.voices]) {
+    // Deleting the current entry while iterating a Set is safe.
+    for (const voice of this.voices) {
       voice.source.stop();
       this.release(voice);
     }
@@ -291,4 +287,46 @@ export class SoundEngine {
     for (const bus of this.parts.values()) bus.send.disconnect();
     this.lastValue.clear();
   }
+}
+
+/** A loaded sample with a loop region. */
+type LoopedSample = Loaded & { loopStart: number; loopEnd: number };
+
+function isLooped(sample: Loaded): sample is LoopedSample {
+  return sample.loopStart !== undefined && sample.loopEnd !== undefined;
+}
+
+/** Loops the sample until `releaseAt`, then fades it over `release` seconds; returns when it can stop. */
+function loopUntilRelease({ source, gain }: { source: AudioBufferSourceNode; gain: GainNode }, sample: LoopedSample, releaseAt: number, release: number): number {
+  source.loop = true;
+  source.loopStart = sample.loopStart;
+  source.loopEnd = sample.loopEnd;
+  const fade = Math.max(0.001, release);
+  gain.gain.setTargetAtTime(0, releaseAt, fade / 3);
+  return releaseAt + fade * 5;
+}
+
+/**
+ * Cancels a param's automation from `time` on, keeping the value it has then where the browser can
+ * (`cancelAndHoldAtTime`; not in Firefox). Elsewhere a ramp in progress is dropped, which can step the
+ * value back to the ramp's start: for a voice's 5 ms fade-in, a step down to silence.
+ */
+function holdFrom(param: AudioParam, time: number): void {
+  if (typeof param.cancelAndHoldAtTime === "function") param.cancelAndHoldAtTime(time);
+  else param.cancelScheduledValues(time);
+}
+
+/**
+ * Sets a voice's playback rate for its note, gliding from the previous note when it asks to; returns the
+ * rate and the glide's starting rate. MIDI 0..127 keeps the rate finite and positive, whatever
+ * transposition does to a note.
+ */
+function setRate(param: AudioParam, event: NoteEvent, baseNote: number): { rate: number; glideFrom?: number } {
+  const ratio = (note: number): number => 2 ** ((clamp(note, 0, 127) - baseNote) / 12);
+  const rate = ratio(event.note);
+  const glides = event.glideFrom !== undefined && event.glideTime !== undefined && event.glideTime > 0;
+  const glideFrom = glides ? ratio(event.glideFrom!) : undefined;
+  param.setValueAtTime(glideFrom ?? rate, event.time);
+  if (glideFrom !== undefined) param.linearRampToValueAtTime(rate, event.time + event.glideTime!);
+  return { rate, glideFrom };
 }

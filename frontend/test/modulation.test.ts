@@ -220,6 +220,16 @@ describe("applyBindings", () => {
     expect(bare.delayFeedback).toBe(0);
   });
 
+  it("keeps tempo within 1..300 BPM and transposition within 24 degrees, whatever a binding asks", () => {
+    const tempo = (range: [number, number]) => applyBindings(song([{ source: "flow", target: "tempo", range }]), { ...values, flow: 1 }).tempo;
+    expect(tempo([60, 100000])).toBe(300);
+    expect(tempo([60, -5])).toBe(1);
+    const transpose = (to: number) => applyBindings(song([{ source: "flow", target: "transpose", range: [0, to] }]), { ...values, flow: 1 }).transpose;
+    expect(transpose(1e9)).toBe(24);
+    expect(transpose(-1e9)).toBe(-24);
+    expect(transpose(5)).toBe(5);
+  });
+
   it("applies the three curves", () => {
     const at = (curveName: Binding["curve"]): number =>
       applyBindings(song([{ source: "flow", target: "tempo", range: [60, 120], curve: curveName }]), values).tempo;

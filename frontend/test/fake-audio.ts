@@ -5,7 +5,7 @@
  */
 
 export interface ParamCall {
-  method: "setValueAtTime" | "setTargetAtTime" | "linearRampToValueAtTime";
+  method: "setValueAtTime" | "setTargetAtTime" | "linearRampToValueAtTime" | "cancelScheduledValues";
   args: number[];
 }
 
@@ -22,6 +22,10 @@ export class FakeParam {
   }
   linearRampToValueAtTime(value: number, time: number): this {
     this.calls.push({ method: "linearRampToValueAtTime", args: [value, time] });
+    return this;
+  }
+  cancelScheduledValues(time: number): this {
+    this.calls.push({ method: "cancelScheduledValues", args: [time] });
     return this;
   }
   /** Calls of one method, in order. */
@@ -165,19 +169,35 @@ export class FakeContext {
     this.buffers.push(buffer);
     return buffer;
   }
+  private stateListeners = new Set<() => void>();
+  addEventListener(type: string, listener: () => void): void {
+    if (type === "statechange") this.stateListeners.add(listener);
+  }
+  removeEventListener(type: string, listener: () => void): void {
+    if (type === "statechange") this.stateListeners.delete(listener);
+  }
+  /** Changes the state as the browser would, firing `statechange` when it differs. */
+  setState(state: FakeContext["state"]): void {
+    if (this.state === state) return;
+    this.state = state;
+    for (const listener of [...this.stateListeners]) listener();
+  }
+  get stateListenerCount(): number {
+    return this.stateListeners.size;
+  }
   async resume(): Promise<void> {
     this.resumes++;
     if (this.resumeOutcome === "reject") throw new Error("resume refused");
     if (this.resumeOutcome === "pending") return new Promise<void>(() => undefined);
-    this.state = this.resumeOutcome;
+    this.setState(this.resumeOutcome);
   }
   async suspend(): Promise<void> {
     this.suspends++;
-    this.state = "suspended";
+    this.setState("suspended");
   }
   async close(): Promise<void> {
     this.closes++;
-    this.state = "closed";
+    this.setState("closed");
   }
 
   /** Every node of a kind, in creation order. */

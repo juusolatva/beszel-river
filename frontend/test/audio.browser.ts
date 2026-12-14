@@ -1,6 +1,6 @@
 import { SoundEngine } from "../src/audio/engine";
 import { SOURCE_NAMES, type Modulation } from "../src/audio/modulation";
-import type { SourceName } from "../src/audio/song";
+import type { Song, SourceName } from "../src/audio/song";
 import { placeholder } from "../src/audio/songs/placeholder";
 import { renderInstrument, type RenderedSample } from "../src/audio/synth";
 import { mulberry32 } from "../src/util/math";
@@ -20,8 +20,8 @@ function modulation(hits: number[]): Modulation {
   return { values, hits, streams: [{ pan: -0.6, weight: 1 }, { pan: 0.6, weight: 1 }] };
 }
 
-/** Renders the placeholder song for 20 s through the real engine on an offline context, with steady modulation and an optional hit. */
-async function render(volume: number, hitAt?: number): Promise<Float32Array[]> {
+/** Renders the placeholder song for 20 s through the real engine on an offline context, with steady modulation, an optional hit and an optional mute. */
+async function render(volume: number, hitAt?: number, muteAt?: number): Promise<Float32Array[]> {
   const ctx = new OfflineAudioContext(2, SECONDS * SAMPLE_RATE, SAMPLE_RATE);
   const random = mulberry32(3);
   const samples = new Map<string, RenderedSample[]>();
@@ -38,9 +38,51 @@ async function render(volume: number, hitAt?: number): Promise<Float32Array[]> {
     if (hits.length) hitSent = true;
     engine.update(modulation(hits), 0.3, now);
   }
+  // Muted mid-song, as the button does: the volume glides to zero from the context's own clock at that point.
+  if (muteAt !== undefined) {
+    void ctx.suspend(muteAt).then(() => {
+      engine.setVolume(0);
+      return ctx.resume();
+    });
+  }
   const buffer = await ctx.startRendering();
   engine.dispose();
   return [buffer.getChannelData(0), buffer.getChannelData(1)];
+}
+
+/** One quiet sine part playing `count` notes at once, 0.4 s into the render, and nothing else. */
+function chord(count: number): Song {
+  return {
+    tempo: 120,
+    stepsPerBeat: 2,
+    beatsPerBar: 4,
+    root: "C",
+    scale: "major",
+    instruments: { tone: { layers: [{ wave: "sine" }], amp: { attack: 0.02, decay: 0, sustain: 1, release: 0.05 }, length: 1 } },
+    parts: { all: { instrument: "tone" } },
+    phrases: { p: { steps: 8, notes: Array.from({ length: count }, (_, i) => ({ at: 0, length: 4, pitch: "C4", velocity: 0.02, pan: i % 2 ? 0.2 : -0.2 })) } },
+    sections: { s: { bars: 1, parts: { all: "p" } } },
+    arrangement: [{ section: "s" }],
+  };
+}
+
+/**
+ * Largest second difference over a render of `count` simultaneous notes: tiny for smooth sines (their
+ * curvature), about the size of the jump for a click, so a voice cut off at full level stands out.
+ */
+async function largestCurvature(count: number): Promise<number> {
+  const song = chord(count);
+  const ctx = new OfflineAudioContext(1, SAMPLE_RATE, SAMPLE_RATE);
+  const samples = new Map([["tone", renderInstrument(song.instruments.tone!, SAMPLE_RATE, mulberry32(5))]]);
+  const engine = new SoundEngine(ctx, song, samples, mulberry32(6));
+  engine.setVolume(1);
+  engine.start(0.4);
+  engine.update(modulation([]), 0.3, 0.2);
+  const data = (await ctx.startRendering()).getChannelData(0);
+  engine.dispose();
+  let step = 0;
+  for (let i = 2; i < data.length; i++) step = Math.max(step, Math.abs(data[i]! - 2 * data[i - 1]! + data[i - 2]!));
+  return step;
 }
 
 function energy(channels: Float32Array[], from: number, to: number): number {
@@ -71,6 +113,7 @@ export async function runAudioBrowserChecks(): Promise<Record<string, number>> {
   const withHit = await render(1, HIT_AT);
   const half = await render(0.5);
   const silent = await render(0);
+  const muted = await render(1, undefined, 5);
 
   const base = stats(full);
   assert(!base.nan, "the render has NaN samples");
@@ -93,6 +136,16 @@ export async function runAudioBrowserChecks(): Promise<Record<string, number>> {
   assert(Math.abs(ratio - 0.5) < 0.02, `volume 0.5 gives ${ratio} of the level, not 0.5`);
   const mute = stats(silent);
   assert(mute.peak === 0 && !mute.nan, `volume 0 is not silent: peak ${mute.peak}`);
+  // A mute while playing: sound before it, near silence once the 50 ms glide has run its course.
+  const beforeMute = energy(muted, 4, 5);
+  const afterMute = energy(muted, 5.5, SECONDS);
+  assert(beforeMute > 0 && afterMute < beforeMute * 1e-6, `muting while playing leaves sound: ${afterMute} after vs ${beforeMute} before`);
 
-  return { rms: base.rms, peak: base.peak, hitGain: loud / quiet, halfRatio: ratio };
+  // Stealing: 8 notes over the voice cap fade out rather than step, so the largest curvature stays that of the
+  // cap's worth of notes (within the limiter's bend).
+  const capped = await largestCurvature(32);
+  const stolen = await largestCurvature(40);
+  assert(stolen <= capped * 1.5, `voices stolen at the cap click: curvature ${stolen} vs ${capped} without stealing`);
+
+  return { rms: base.rms, peak: base.peak, hitGain: loud / quiet, halfRatio: ratio, muteRatio: afterMute / beforeMute, stealCurvature: stolen / capped };
 }

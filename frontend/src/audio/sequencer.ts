@@ -1,7 +1,7 @@
 import type { Random } from "../util/math";
-import type { Modulation, Targets } from "./modulation";
+import { conditionHolds, type Modulation, type Targets } from "./modulation";
 import { pitchNumber } from "./song";
-import type { ArrangementChoice, Condition, Part, Phrase, Song, SongNote } from "./song";
+import type { ArrangementChoice, Part, Phrase, Song, SongNote } from "./song";
 
 /** One note to play, in context-clock seconds and MIDI note numbers. */
 export interface NoteEvent {
@@ -39,14 +39,6 @@ function notesAt(phrase: Phrase, step: number): SongNote[] {
 /** Most hits kept for the next step; older ones are dropped. */
 const MAX_QUEUED_HITS = 8;
 
-/** Same semantics as the modulation module's `conditionHolds`, kept here so the sequencer has no runtime dependency on it. */
-function holds(condition: Condition | undefined, values: Modulation["values"]): boolean {
-  if (!condition) return true;
-  const value = values[condition.source];
-  if (condition.above !== undefined && !(value > condition.above)) return false;
-  if (condition.below !== undefined && !(value < condition.below)) return false;
-  return true;
-}
 
 /**
  * Turns a song, modulation and time into note events. It has no timer: the caller says how far to schedule,
@@ -129,7 +121,8 @@ export class Sequencer {
     const loopFrom = this.song.loopFrom ?? 0;
     let index = this.cursor;
     this.stepInSection = 0;
-    for (let tries = 0; tries < entries.length; tries++) {
+    // Each entry once at most: when none can play, the caller plays a silent bar.
+    for (let tries = entries.length; tries > 0; tries--) {
       const entry = entries[index]!;
       const choices = "choose" in entry ? entry.choose : [entry];
       const picked = this.pick(choices, mod);
@@ -157,7 +150,7 @@ export class Sequencer {
 
   /** Weighted random pick among the choices whose condition holds; no random is used for a single candidate. */
   private pick(choices: ArrangementChoice[], mod: Modulation): ArrangementChoice | undefined {
-    const candidates = choices.filter((c) => holds(c.when, mod.values) && (c.weight ?? 1) > 0);
+    const candidates = choices.filter((c) => conditionHolds(c.when, mod.values) && (c.weight ?? 1) > 0);
     if (candidates.length <= 1) return candidates[0];
     let total = 0;
     for (const c of candidates) total += c.weight ?? 1;
@@ -166,7 +159,7 @@ export class Sequencer {
       roll -= c.weight ?? 1;
       if (roll < 0) return c;
     }
-    return candidates[candidates.length - 1];
+    return candidates.at(-1);
   }
 
   private playStep(ctx: StepContext): void {
@@ -201,10 +194,10 @@ export class Sequencer {
   private playNote(ctx: StepContext, voice: ActiveVoice, note: SongNote, hitPan: number | undefined): void {
     const [name, part] = voice;
     const { time, stepDuration, mod, targets, emit } = ctx;
-    if (!holds(note.when, mod.values)) return;
+    if (!conditionHolds(note.when, mod.values)) return;
     const bound = targets.parts[name];
     const probability = (note.chance ?? 1) * (bound?.chance ?? 1);
-    if (probability < 1 && !(this.random() < probability)) return;
+    if (probability < 1 && this.random() >= probability) return;
     const midi = pitchNumber(this.song, note.pitch, targets.transpose);
     const event: NoteEvent = {
       time,
@@ -234,9 +227,9 @@ export class Sequencer {
   private deal(name: string, streams: Modulation["streams"]): number {
     let total = 0;
     for (const s of streams) total += Math.max(0, s.weight);
-    if (streams.length === 0 || !(total > 0)) return 0;
+    if (streams.length === 0 || Number.isNaN(total) || total <= 0) return 0;
     let credit = this.credits.get(name);
-    if (!credit || credit.length !== streams.length) {
+    if (credit?.length !== streams.length) {
       credit = new Array<number>(streams.length).fill(0);
       this.credits.set(name, credit);
     }

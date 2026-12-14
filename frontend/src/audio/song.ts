@@ -197,6 +197,21 @@ export interface Song {
 /** Highest delay feedback, whatever a song or binding asks for, so echoes always die away. */
 export const MAX_DELAY_FEEDBACK = 0.85;
 
+// Limits that keep a song from freezing the page or failing to start. A typo in a song (an extra zero) then
+// fails validation and the tests instead of a visitor's browser.
+/** Fastest tempo, BPM, for the song and any tempo binding; with `MAX_STEPS_PER_BEAT` at most 80 steps per second. */
+export const MAX_TEMPO = 300;
+export const MAX_STEPS_PER_BEAT = 16;
+/** Shortest and longest instrument sample, seconds; the shortest is still a few hundred samples at any rate. */
+export const MIN_SAMPLE_SECONDS = 0.01;
+export const MAX_SAMPLE_SECONDS = 20;
+/** All of a song's rendered samples together, seconds (a `highBase` instrument counts twice). */
+export const MAX_TOTAL_SAMPLE_SECONDS = 120;
+/** Earliest loop start, seconds: the loop crossfade needs audio before it. */
+export const MIN_LOOP_START = 0.01;
+/** Notes are clamped to MIDI 0..127; transposition by bindings to this many scale degrees either way. */
+export const MAX_TRANSPOSE = 24;
+
 const SCALES: Record<ScaleName, readonly number[]> = {
   major: [0, 2, 4, 5, 7, 9, 11],
   minor: [0, 2, 3, 5, 7, 8, 10],
@@ -252,16 +267,26 @@ const SOURCES: Record<SourceName, true> = {
   lane0: true, lane1: true, lane2: true, lane3: true, lane4: true, lane5: true,
 };
 const WAVES: Record<Waveform, true> = { sine: true, triangle: true, saw: true, square: true, noise: true };
-const FILTERS = ["lowpass", "bandpass", "highpass"];
-const CURVES = ["linear", "exp", "smooth"];
-const PART_PARAMS = ["gain", "cutoff", "send", "chance"];
-const BINDING_TARGETS = ["tempo", "transpose", "masterCutoff", "delayFeedback"];
+const FILTERS = new Set<unknown>(["lowpass", "bandpass", "highpass"]);
+const CURVES = new Set<unknown>(["linear", "exp", "smooth"]);
+const PART_PARAMS = new Set<unknown>(["gain", "cutoff", "send", "chance"]);
+const BINDING_TARGETS = new Set<unknown>(["tempo", "transpose", "masterCutoff", "delayFeedback"]);
 
 const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const isPositive = (value: unknown): boolean => isFiniteNumber(value) && value > 0;
 const isNonNegative = (value: unknown): boolean => isFiniteNumber(value) && value >= 0;
 const inRange = (value: unknown, min: number, max: number): boolean => isFiniteNumber(value) && value >= min && value <= max;
-const isOwn = (record: object, key: string): boolean => Object.prototype.hasOwnProperty.call(record, key);
+const isOwn = (record: object, key: string): boolean => Object.hasOwn(record, key);
+/** `value < limit`, except that a limit that is not a number never fails it: a bad limit has its own error. */
+const isBelow = (value: number, limit: unknown): boolean => {
+  const bound = Number(limit);
+  return Number.isNaN(bound) || value < bound;
+};
+/** `value <= limit`, with the same exception. */
+const isAtMost = (value: number, limit: unknown): boolean => {
+  const bound = Number(limit);
+  return Number.isNaN(bound) || value <= bound;
+};
 const isPositiveInteger = (value: unknown): boolean => Number.isInteger(value) && (value as number) > 0;
 
 // Optional fields: absent is fine, present must pass the test.
@@ -283,8 +308,8 @@ function checkerFor(errors: string[], where: string): Check {
 function noteNameProblem(name: string | undefined): string | undefined {
   if (name === undefined) return undefined;
   try {
-    noteNumber(name);
-    return undefined;
+    const note = noteNumber(name);
+    return note >= 0 && note <= 127 ? undefined : `note "${name}" is outside MIDI 0..127`;
   } catch {
     return `bad note name "${name}"`;
   }
@@ -308,12 +333,12 @@ function checkLayer(check: Check, layer: OscillatorLayer): void {
 /** 0 <= start < end <= length, all finite. */
 function isValidLoop(loop: { start: number; end: number }, length: number): boolean {
   const { start, end } = loop;
-  return isFiniteNumber(start) && isFiniteNumber(end) && start >= 0 && start < end && !(end > length);
+  return isFiniteNumber(start) && isFiniteNumber(end) && start >= 0 && start < end && isAtMost(end, length);
 }
 
 function checkFilter(where: string, filter: FilterSpec, errors: string[]): void {
   const check = checkerFor(errors, where);
-  check(FILTERS.includes(filter.type), `unknown filter type "${String(filter.type)}"`);
+  check(FILTERS.has(filter.type), `unknown filter type "${String(filter.type)}"`);
   check(isPositive(filter.cutoff), "filter cutoff must be > 0");
   check(optionalInRange(filter.resonance, 0.5, 20), "filter resonance must be 0.5..20");
   check(optionalFinite(filter.envelopeOctaves), "envelopeOctaves must be finite");
@@ -326,7 +351,7 @@ function checkInstrument(name: string, instrument: Instrument, errors: string[])
   if (!Array.isArray(instrument.layers) || instrument.layers.length === 0) check(false, "needs at least one layer");
   else instrument.layers.forEach((layer, i) => checkLayer(checkerFor(errors, `${where} layer ${i}`), layer));
   checkEnvelope(checkerFor(errors, `${where} amp`), instrument.amp);
-  check(isPositive(instrument.length), "length must be > 0");
+  check(inRange(instrument.length, MIN_SAMPLE_SECONDS, MAX_SAMPLE_SECONDS), `length must be ${MIN_SAMPLE_SECONDS}..${MAX_SAMPLE_SECONDS} s`);
   if (instrument.loop) check(isValidLoop(instrument.loop, instrument.length), "loop must satisfy 0 <= start < end <= length");
   for (const key of ["base", "highBase"] as const) {
     const problem = noteNameProblem(instrument[key]);
@@ -337,13 +362,37 @@ function checkInstrument(name: string, instrument: Instrument, errors: string[])
   if (instrument.filter) checkFilter(where, instrument.filter, errors);
 }
 
-const isLoopStartTooEarly = (start: unknown): boolean => isFiniteNumber(start) && start >= 0 && start < 0.01;
+const isLoopStartTooEarly = (start: unknown): boolean => isFiniteNumber(start) && start >= 0 && start < MIN_LOOP_START;
 
-/** The crossfade of a looped sample needs audio before the loop start. */
+/** When an instrument's envelopes have settled: a loop that starts earlier would repeat an attack or sweep. */
+export function settleTime(instrument: Instrument): number {
+  const { amp, filter, pitch } = instrument;
+  // Optional chaining throughout: this also runs on songs that fail validation elsewhere.
+  const ampSettles = (amp?.attack ?? 0) + (amp?.decay ?? 0);
+  const filterSettles = filter?.envelope && filter.envelopeOctaves ? filter.envelope.attack + filter.envelope.decay : 0;
+  // Five time constants leave under 1 % of the pitch sweep.
+  return Math.max(ampSettles, filterSettles, (pitch?.time ?? 0) * 5);
+}
+
+/** The crossfade of a looped sample needs audio before the loop start, and the loop must hold the sustain. */
 function checkLoopStart(name: string, instrument: Instrument, errors: string[]): void {
-  if (isLoopStartTooEarly(instrument.loop?.start)) {
-    errors.push(`instrument "${name}": loop start must be >= 0.01 s (the loop crossfade needs audio before it)`);
+  const start = instrument.loop?.start;
+  if (isLoopStartTooEarly(start)) {
+    errors.push(`instrument "${name}": loop start must be >= ${MIN_LOOP_START} s (the loop crossfade needs audio before it)`);
   }
+  const settled = settleTime(instrument);
+  if (isFiniteNumber(start) && start < settled) {
+    errors.push(`instrument "${name}": loop start must be >= ${settled} s, after its envelopes reach sustain`);
+  }
+}
+
+/** Rendered seconds of every sample, so a song cannot ask for more memory than a phone should give it. */
+function checkSampleBudget(song: Song, errors: string[]): void {
+  let total = 0;
+  for (const instrument of Object.values(song.instruments)) {
+    if (isFiniteNumber(instrument.length)) total += instrument.length * (instrument.highBase ? 2 : 1);
+  }
+  if (total > MAX_TOTAL_SAMPLE_SECONDS) errors.push(`instruments: ${total} s of samples in all, more than ${MAX_TOTAL_SAMPLE_SECONDS} s`);
 }
 
 function checkCondition(check: Check, condition: Condition | undefined): void {
@@ -361,12 +410,12 @@ function checkPitch(check: Check, pitch: Pitch): void {
     return;
   }
   check(Number.isInteger(pitch.degree) && pitch.degree >= 1, "degree must be an integer >= 1");
-  check(Number.isInteger(pitch.octave), "octave must be an integer");
-  check(optionalFinite(pitch.shift), "shift must be finite");
+  check(Number.isInteger(pitch.octave) && pitch.octave >= -1 && pitch.octave <= 9, "octave must be an integer -1..9");
+  check(pitch.shift === undefined || inRange(pitch.shift, -12, 12), "shift must be -12..12");
 }
 
 function checkNote(song: Song, note: SongNote, steps: number, check: Check): void {
-  check(isFiniteNumber(note.at) && note.at >= 0 && !(note.at >= steps), `at ${String(note.at)} is outside 0..${steps - 1}`);
+  check(isFiniteNumber(note.at) && note.at >= 0 && isBelow(note.at, steps), `at ${String(note.at)} is outside 0..${steps - 1}`);
   check(isPositive(note.length), "length must be > 0");
   checkPitch(check, note.pitch);
   check(note.instrument === undefined || isOwn(song.instruments, note.instrument), `unknown instrument "${note.instrument}"`);
@@ -421,9 +470,9 @@ function checkArrangement(song: Song, errors: string[]): void {
 function checkBindingTarget(song: Song, check: Check, target: BindingTarget): void {
   if (typeof target === "object") {
     check(isOwn(song.parts, target.part), `unknown part "${target.part}"`);
-    check(PART_PARAMS.includes(target.param), `unknown part parameter "${String(target.param)}"`);
+    check(PART_PARAMS.has(target.param), `unknown part parameter "${String(target.param)}"`);
   } else {
-    check(BINDING_TARGETS.includes(target), `unknown target "${String(target)}"`);
+    check(BINDING_TARGETS.has(target), `unknown target "${String(target)}"`);
   }
 }
 
@@ -434,7 +483,7 @@ function checkBinding(song: Song, check: Check, binding: Binding): void {
   const finiteRange = isFiniteNumber(low) && isFiniteNumber(high);
   check(finiteRange, "range must be two finite numbers");
   check(!finiteRange || binding.curve !== "exp" || (low! > 0 && high! > 0), "an exp range must be > 0 at both ends");
-  check(binding.curve === undefined || CURVES.includes(binding.curve), `unknown curve "${String(binding.curve)}"`);
+  check(binding.curve === undefined || CURVES.has(binding.curve), `unknown curve "${String(binding.curve)}"`);
 }
 
 function checkPhrase(song: Song, name: string, phrase: Phrase, errors: string[]): void {
@@ -460,6 +509,8 @@ function checkTiming(song: Song, errors: string[]): void {
   for (const key of ["tempo", "stepsPerBeat", "beatsPerBar"] as const) {
     if (!isPositive(song[key])) errors.push(`${key} must be a positive number`);
   }
+  if (isFiniteNumber(song.tempo) && song.tempo > MAX_TEMPO) errors.push(`tempo must be at most ${MAX_TEMPO}`);
+  if (isFiniteNumber(song.stepsPerBeat) && song.stepsPerBeat > MAX_STEPS_PER_BEAT) errors.push(`stepsPerBeat must be at most ${MAX_STEPS_PER_BEAT}`);
 }
 
 function checkKey(song: Song, errors: string[]): void {
@@ -486,6 +537,7 @@ function checkDelay(delay: Song["delay"], errors: string[]): void {
 export function validateSong(song: Song): string[] {
   const errors: string[] = [];
   for (const [name, instrument] of Object.entries(song.instruments)) checkLoopStart(name, instrument, errors);
+  checkSampleBudget(song, errors);
   checkTiming(song, errors);
   checkKey(song, errors);
   for (const [name, instrument] of Object.entries(song.instruments)) checkInstrument(name, instrument, errors);
