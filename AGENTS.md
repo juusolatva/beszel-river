@@ -113,7 +113,7 @@ What remains, scores as of 2026-12-06:
     - `StreamServer.handle` (`bridge/src/server.ts`).
 - **Accepted; do not chase:**
   - The argument counts of `Renderer.render`, `Renderer.renderGpu` and `GpuParticleDrawer.draw`. A parameter object on the per-frame path would have to be a reused mutable one.
-  - Primitive Obsession, which CodeScene measures across a whole file, in `frontend/src/render/renderer.ts`, `frontend/src/sim/streams.ts`, `frontend/src/sim/gpu-lifecycle.ts` and `bridge/src/pipeline/mix.ts`; and in the sound code, `frontend/src/audio/engine.ts`, `synth.ts`, `modulation.ts`, `song.ts` and `frontend/test/fake-audio.ts` (suppressed in CodeScene on PR #177): times, frequencies, gains and MIDI notes are plain numbers there, as in the Web Audio API they feed, and wrapping them would cost the per-sample loops without making them clearer.
+  - Primitive Obsession, which CodeScene measures across a whole file, in `frontend/src/render/renderer.ts`, `frontend/src/sim/streams.ts`, `frontend/src/sim/gpu-lifecycle.ts` and `bridge/src/pipeline/mix.ts`; and in the sound code, `frontend/src/audio/engine.ts`, `frontend/src/audio/synth.ts`, `frontend/src/audio/modulation.ts`, `frontend/src/audio/song.ts` and `frontend/test/fake-audio.ts` (suppressed in CodeScene on PR #177): times, frequencies, gains and MIDI notes are plain numbers there, as in the Web Audio API they feed, and wrapping them would cost the per-sample loops without making them clearer.
 
 These refactorings must not change behaviour:
 
