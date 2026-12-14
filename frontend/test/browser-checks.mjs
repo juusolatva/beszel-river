@@ -51,14 +51,23 @@ const CHECKS = [
 /** Result fields left out of the printed summary: per-window and per-step detail. */
 const BULKY = new Set(["windows", "transitions", "rotationCurve", "failedWindows", "results", "rng", "lastBirth"]);
 const LAUNCH_TIMEOUT_MS = 30000;
+/** Node's timers take at most this many ms; a longer check limit would fire at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Vite start attempts, each on a newly chosen port, in case another process takes one first. */
+const VITE_ATTEMPTS = 3;
 const SERVER_TIMEOUT_MS = 60000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const frontend = dirname(dirname(fileURLToPath(import.meta.url)));
 
 const unknown = (options.only ?? []).filter((name) => !CHECKS.some((check) => check.name === name));
 const scale = Number(options["timeout-scale"]);
-if (unknown.length || !(scale > 0)) {
-  console.error(unknown.length ? `Unknown checks: ${unknown.join(", ")}; known: ${CHECKS.map((c) => c.name).join(", ")}` : "--timeout-scale must be a positive number");
+const longest = Math.max(...CHECKS.map((check) => check.seconds)) * 1000;
+if (unknown.length) {
+  console.error(`Unknown checks: ${unknown.join(", ")}; known: ${CHECKS.map((c) => c.name).join(", ")}`);
+  process.exit(2);
+}
+if (!(Number.isFinite(scale) && scale > 0 && longest * scale <= MAX_TIMER_MS)) {
+  console.error(`--timeout-scale must be a positive number up to ${Math.floor(MAX_TIMER_MS / longest)}`);
   process.exit(2);
 }
 if (options.out && existsSync(options.out)) {
@@ -85,8 +94,23 @@ function viteBin() {
   return join(dirname(manifest), typeof bin === "string" ? bin : bin.vite);
 }
 
-/** Starts Vite in the frontend workspace on a free port and waits until it serves the host page. */
+/**
+ * Starts Vite in the frontend workspace on a free port and waits until it serves the host page. The port
+ * is free when chosen; another process could still take it before Vite binds it, so a Vite that exits
+ * gets another port, up to `VITE_ATTEMPTS` times.
+ */
 async function startVite() {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await startViteOnce();
+    } catch (error) {
+      if (attempt >= VITE_ATTEMPTS || !error.viteExited) throw error;
+      console.error(`${error.message}; retrying on another port`);
+    }
+  }
+}
+
+async function startViteOnce() {
   const port = await freePort();
   const vite = spawn(process.execPath, [viteBin(), "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: frontend,
@@ -95,7 +119,7 @@ async function startVite() {
   const origin = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + SERVER_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (vite.exitCode !== null) throw new Error(`Vite exited with status ${vite.exitCode}`);
+    if (vite.exitCode !== null) throw Object.assign(new Error(`Vite exited with status ${vite.exitCode}`), { viteExited: true });
     try {
       if ((await fetch(`${origin}/test/gpu-benchmark.html`, { signal: AbortSignal.timeout(2000) })).ok) return { vite, origin };
     } catch {}
@@ -112,9 +136,15 @@ function startChrome(profile) {
     "--headless=new", "--ignore-gpu-blocklist", ...angle, "--window-size=1280,800", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   return new Promise((resolve, reject) => {
     let text = "";
-    const timer = setTimeout(() => reject(new Error("Chrome did not report a debugging port")), LAUNCH_TIMEOUT_MS);
-    chrome.once("error", (error) => reject(new Error(`cannot start ${options.chrome}: ${error.message}`)));
-    chrome.once("exit", () => reject(new Error("Chrome exited before it reported a debugging port")));
+    // A launch that fails stops Chrome too: the caller never gets the process to clean up.
+    const fail = (message) => {
+      clearTimeout(timer);
+      chrome.kill();
+      reject(new Error(message));
+    };
+    const timer = setTimeout(() => fail("Chrome did not report a debugging port"), LAUNCH_TIMEOUT_MS);
+    chrome.once("error", (error) => fail(`cannot start ${options.chrome}: ${error.message}`));
+    chrome.once("exit", () => fail("Chrome exited before it reported a debugging port"));
     chrome.stderr.setEncoding("utf8");
     const read = (chunk) => {
       text += chunk;
@@ -166,39 +196,50 @@ function client(ws) {
     });
 }
 
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Leaves bulky per-window detail out, so the log shows what each check measured. */
 function summary(result) {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-  return Object.fromEntries(Object.entries(result).filter(([key]) => !BULKY.has(key)));
+  return isRecord(result) ? Object.fromEntries(Object.entries(result).filter(([key]) => !BULKY.has(key))) : result;
+}
+
+/** The expression that imports a check's module, calls it and applies its pass condition, as JSON. */
+function checkExpression(check) {
+  const condition = check.pass ? `if (!(${check.pass})) throw new Error(${JSON.stringify(`result does not meet ${check.pass}`)});` : "";
+  return `(async () => {
+    const module = await import(${JSON.stringify(check.module)});
+    const result = await module.${check.call};
+    ${condition}
+    return JSON.stringify(result ?? null);
+  })()`;
+}
+
+/** Loads the host page in a tab and evaluates one check there; throws the page's error when it fails. */
+async function evaluateCheck(call, origin, check) {
+  await call("Page.enable");
+  const { errorText } = await call("Page.navigate", { url: `${origin}/test/gpu-benchmark.html` });
+  if (errorText) throw new Error(`cannot load the host page: ${errorText}`);
+  const reply = await call("Runtime.evaluate", { expression: checkExpression(check), awaitPromise: true, returnByValue: true }, check.seconds * scale * 1000);
+  if (reply.exceptionDetails) {
+    const description = reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text;
+    throw new Error(description.split("\n    at ")[0]);
+  }
+  return JSON.parse(reply.result.value);
 }
 
 /** Runs one check in a new tab and returns its outcome; never throws. */
 async function runCheck(browserCall, port, origin, check) {
   const started = Date.now();
+  const seconds = () => (Date.now() - started) / 1000;
   let targetId;
   let ws;
   try {
     ({ targetId } = await browserCall("Target.createTarget", { url: "about:blank" }));
     ws = await connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`);
-    const call = client(ws);
-    await call("Page.enable");
-    const { errorText } = await call("Page.navigate", { url: `${origin}/test/gpu-benchmark.html` });
-    if (errorText) throw new Error(`cannot load the host page: ${errorText}`);
-    const expression = `(async () => {
-      const module = await import(${JSON.stringify(check.module)});
-      const result = await module.${check.call};
-      ${check.pass ? `if (!(${check.pass})) throw new Error(${JSON.stringify(`result does not meet ${check.pass}`)});` : ""}
-      return JSON.stringify(result ?? null);
-    })()`;
-    const limitMs = check.seconds * scale * 1000;
-    const reply = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, limitMs);
-    if (reply.exceptionDetails) {
-      const description = reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text;
-      throw new Error(description.split("\n    at ")[0]);
-    }
-    return { name: check.name, passed: true, seconds: (Date.now() - started) / 1000, result: JSON.parse(reply.result.value) };
+    const result = await evaluateCheck(client(ws), origin, check);
+    return { name: check.name, passed: true, seconds: seconds(), result };
   } catch (error) {
-    return { name: check.name, passed: false, seconds: (Date.now() - started) / 1000, error: error.message };
+    return { name: check.name, passed: false, seconds: seconds(), error: error.message };
   } finally {
     ws?.close();
     if (targetId) await browserCall("Target.closeTarget", { targetId }).catch(() => {});
