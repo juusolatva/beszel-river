@@ -27,6 +27,17 @@ describe("GPU integer free scan", () => {
     });
   }
 
+  it("restores dithering after its passes, also when a draw fails, for the renderer's RGBA8 trails", () => {
+    const ditherCalls = (calls: unknown[][]) => calls.filter(([, cap]) => cap === "DITHER").map(([method]) => method);
+    const healthy = createFakeGl();
+    new GpuFreeScan(healthy.gl, 100).scan(healthy.gl.createBuffer()!);
+    expect(ditherCalls(healthy.calls)).toEqual(["disable", "enable"]);
+    const failing = createFakeGl({ overrides: { drawArrays: () => { throw new Error("draw"); } } });
+    const scan = new GpuFreeScan(failing.gl, 100);
+    expect(() => scan.scan(failing.gl.createBuffer()!)).toThrow("draw");
+    expect(ditherCalls(failing.calls)).toEqual(["disable", "enable"]);
+  });
+
   it("rejects unavailable targets and cleans up both setup and draw failures", () => {
     for (const capacity of [0, -1, 1.5, NaN]) expect(() => new GpuFreeScan(createFakeGl().gl, capacity)).toThrow();
     for (const method of ["createTexture", "createFramebuffer", "createVertexArray"]) {
