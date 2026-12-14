@@ -63,50 +63,88 @@ export interface GpuSelfCheck extends GpuSelfCheckInput {
   readonly ages: Float32Array;
 }
 
+/** The arrays a slot's initial record and expected outcome are written to. */
+interface Fixture {
+  readonly f: Float32Array;
+  readonly u: Uint32Array;
+  readonly identities: Uint32Array;
+  readonly ages: Float32Array;
+}
+
+/** Starting age of a preloaded particle: far from its lifetime, or close enough to die in step one or two. */
+const START_AGE: Readonly<Record<Exclude<Kind, "free">, number>> = {
+  live: OLD_AGE,
+  diesFirst: LIFE - CHECK_DT / 2,
+  diesSecond: LIFE - CHECK_DT * 1.5,
+};
+
+function countFree(capacity: number): number {
+  let free = 0;
+  for (let i = 0; i < capacity; i++) if (kindOf(i) === "free") free++;
+  return free;
+}
+
+/** Commands for `requests` births, the first `split` in the first birth stream, with cumulative rank ranges. */
+function birthCommands(requests: number, split: number): Uint32Array {
+  const counts = new Map<number, number>([[BIRTH_STREAMS[0], split], [BIRTH_STREAMS[1], requests - split]]);
+  const commands = new Uint32Array(MAX_STREAMS * 4);
+  for (let slot = 0, total = 0; slot < MAX_STREAMS; slot++) {
+    const count = counts.get(slot);
+    commands.set(count === undefined ? [0, 0, total, total] : [GENERATION, 1, total, total + count], slot * 4);
+    total += count ?? 0;
+  }
+  return commands;
+}
+
+/** The stream a free slot of spawn rank `rank` is born into, or null when the limit leaves it unborn. */
+function birthStream(rank: number, births: number, split: number): number | null {
+  if (rank >= births) return null;
+  return rank < split ? BIRTH_STREAMS[0] : BIRTH_STREAMS[1];
+}
+
+function writeFreeSlot(x: Fixture, i: number, stream: number | null): void {
+  x.u.set([0, 0, 0, FREE_BIRTHS], i * WORDS + 12);
+  x.identities.set(stream === null ? [0, 0, 0, FREE_BIRTHS] : [stream, GENERATION, 1, FREE_BIRTHS + 1], i * 4);
+  x.ages[i] = stream === null ? 0 : 2 * CHECK_DT;
+}
+
+function writePreloadedSlot(x: Fixture, i: number, kind: Exclude<Kind, "free">): void {
+  const o = i * WORDS, survives = kind === "live";
+  x.f.set([START_AGE[kind], LIFE, 0, 1], o + 4);
+  x.u.set([OLD_STREAM, OLD_GENERATION, 1, OLD_BIRTHS], o + 12);
+  x.identities.set([OLD_STREAM, OLD_GENERATION, survives ? 1 : 0, OLD_BIRTHS], i * 4);
+  // A dying particle stores the age that killed it and keeps it once dead.
+  x.ages[i] = survives ? OLD_AGE + 2 * CHECK_DT : LIFE + CHECK_DT / 2;
+}
+
 /** Builds the check for a pool of `capacity` slots. */
 export function buildGpuSelfCheck(capacity: number): GpuSelfCheck {
   if (!Number.isSafeInteger(capacity) || capacity <= 0) throw new Error("Invalid GPU capacity");
   const state = new ArrayBuffer(capacity * GPU_STATE_STRIDE_BYTES);
-  const f = new Float32Array(state), u = new Uint32Array(state);
-  const identities = new Uint32Array(capacity * 4), ages = new Float32Array(capacity);
-  let free = 0;
-  for (let i = 0; i < capacity; i++) if (kindOf(i) === "free") free++;
+  const x: Fixture = {
+    f: new Float32Array(state),
+    u: new Uint32Array(state),
+    identities: new Uint32Array(capacity * 4),
+    ages: new Float32Array(capacity),
+  };
   // Live before the step is every slot that is not free, including the ones dying in it: a slot that dies
   // during a step was active in its scan, so it is not free until the next one.
-  const live = capacity - free;
+  const free = countFree(capacity);
   const births = Math.max(0, free - UNBORN);
-  const limit = live + births;
+  const limit = capacity - free + births;
   const requests = births + EXTRA_REQUESTS;
   const split = Math.floor(requests / 2);
-  const commands = new Uint32Array(MAX_STREAMS * 4);
-  for (let slot = 0, total = 0; slot < MAX_STREAMS; slot++) {
-    const index = BIRTH_STREAMS.indexOf(slot as (typeof BIRTH_STREAMS)[number]);
-    const count = index < 0 ? 0 : index === 0 ? split : requests - split;
-    commands.set(index < 0 ? [0, 0, total, total] : [GENERATION, 1, total, total + count], slot * 4);
-    total += count;
-  }
   let rank = 0;
   for (let i = 0; i < capacity; i++) {
     const o = i * WORDS, kind = kindOf(i);
     // Inside the bounds at aspect 1; zero stream data gives no motion, so nothing leaves them.
-    f.set([0.5, 0.5, 0, 0], o);
-    f[o + 8] = 1;
-    if (kind === "free") {
-      u.set([0, 0, 0, FREE_BIRTHS], o + 12);
-      const born = rank < births;
-      identities.set(born ? [rank < split ? BIRTH_STREAMS[0] : BIRTH_STREAMS[1], GENERATION, 1, FREE_BIRTHS + 1] : [0, 0, 0, FREE_BIRTHS], i * 4);
-      ages[i] = born ? 2 * CHECK_DT : 0;
-      rank++;
-      continue;
-    }
-    const age = kind === "live" ? OLD_AGE : kind === "diesFirst" ? LIFE - CHECK_DT / 2 : LIFE - CHECK_DT * 1.5;
-    f.set([age, LIFE, 0, 1], o + 4);
-    u.set([OLD_STREAM, OLD_GENERATION, 1, OLD_BIRTHS], o + 12);
-    identities.set([OLD_STREAM, OLD_GENERATION, kind === "live" ? 1 : 0, OLD_BIRTHS], i * 4);
-    // A dying particle stores the age that killed it and keeps it once dead.
-    ages[i] = kind === "live" ? OLD_AGE + 2 * CHECK_DT : LIFE + CHECK_DT / 2;
+    x.f.set([0.5, 0.5, 0, 0], o);
+    x.f[o + 8] = 1;
+    if (kind === "free") writeFreeSlot(x, i, birthStream(rank++, births, split));
+    else writePreloadedSlot(x, i, kind);
   }
-  return { capacity, state, commands, limit, dt: CHECK_DT, identities, ages };
+  const { identities, ages } = x;
+  return { capacity, state, commands: birthCommands(requests, split), limit, dt: CHECK_DT, identities, ages };
 }
 
 /** The first slot whose identity or age differs from the check's expectation, described, or null. */

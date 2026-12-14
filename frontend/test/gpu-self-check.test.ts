@@ -8,48 +8,75 @@ import { correctReadback } from "./fixtures/gpu-self-check";
 
 const words = (check: GpuSelfCheck) => ({ f: new Float32Array(check.state), u: new Uint32Array(check.state) });
 
-/**
- * The shader's integer rules for one step with births (simulate.vert `birth()` and the age death), applied
- * in JavaScript to the fixture, so the expectations are checked against the rules rather than restated.
- */
-function referenceSteps(check: GpuSelfCheck): { identities: Uint32Array; ages: Float32Array } {
+/** Inclusive prefix count of free slots, as the free scan computes it from the state before a step. */
+function freePrefix(identities: Uint32Array, n: number): Uint32Array {
+  const prefix = new Uint32Array(n);
+  for (let i = 0, free = 0; i < n; i++) prefix[i] = free += identities[i * 4 + 2] === 0 ? 1 : 0;
+  return prefix;
+}
+
+/** The command slot whose rank range holds `rank`, or -1: unborn when the rank is past what was accepted. */
+function commandFor(commands: Uint32Array, rank: number, accepted: number): number {
+  if (rank >= accepted) return -1;
+  for (let slot = 0; slot < MAX_STREAMS; slot++) {
+    if (commands[slot * 4 + 1] === 0) continue;
+    if (rank >= commands[slot * 4 + 2] && rank < commands[slot * 4 + 3]) return slot;
+  }
+  return -1;
+}
+
+/** Per-slot identity, age and lifetime, as the reference steps them. */
+interface Reference {
+  readonly identities: Uint32Array;
+  readonly ages: Float32Array;
+  readonly life: Float32Array;
+}
+
+function initialReference(check: GpuSelfCheck): Reference {
   const { f, u } = words(check);
   const n = check.capacity;
-  const identities = new Uint32Array(n * 4), ages = new Float32Array(n), life = new Float32Array(n);
+  const ref: Reference = { identities: new Uint32Array(n * 4), ages: new Float32Array(n), life: new Float32Array(n) };
   for (let i = 0; i < n; i++) {
-    identities.set(u.subarray(i * 16 + 12, i * 16 + 16), i * 4);
-    ages[i] = f[i * 16 + 4];
-    life[i] = f[i * 16 + 5];
+    ref.identities.set(u.subarray(i * 16 + 12, i * 16 + 16), i * 4);
+    ref.ages[i] = f[i * 16 + 4];
+    ref.life[i] = f[i * 16 + 5];
   }
-  const step = (births: boolean) => {
-    // The scan sees the state before the step: inclusive prefix of free slots.
-    const prefix = new Uint32Array(n);
-    for (let i = 0, free = 0; i < n; i++) prefix[i] = free += identities[i * 4 + 2] === 0 ? 1 : 0;
-    const freeTotal = prefix[n - 1];
-    const live = n - freeTotal;
-    const room = check.limit > live ? check.limit - live : 0;
-    const accepted = Math.min(check.commands[MAX_STREAMS * 4 - 1], room, freeTotal);
-    for (let i = 0; i < n; i++) {
-      const id = identities.subarray(i * 4, i * 4 + 4);
-      if (births && id[2] === 0) {
-        const rank = prefix[i] - 1;
-        for (let slot = 0; rank < accepted && slot < MAX_STREAMS; slot++) {
-          const c = check.commands.subarray(slot * 4, slot * 4 + 4);
-          if (c[1] === 0 || rank < c[2] || rank >= c[3]) continue;
-          id.set([slot, c[0], 1, id[3] + 1]);
-          ages[i] = 0;
-          life[i] = 5; // the shortest random lifetime: newborns outlive two steps either way
-          break;
-        }
-      }
-      if (id[2] === 0) continue;
-      ages[i] = Math.fround(ages[i] + CHECK_DT);
-      if (ages[i] > life[i]) id[2] = 0;
-    }
-  };
-  step(true);
-  step(false);
-  return { identities, ages };
+  return ref;
+}
+
+function bear(ref: Reference, commands: Uint32Array, i: number, slot: number): void {
+  const id = ref.identities.subarray(i * 4, i * 4 + 4);
+  id.set([slot, commands[slot * 4], 1, id[3] + 1]);
+  ref.ages[i] = 0;
+  ref.life[i] = 5; // the shortest random lifetime: newborns outlive two steps either way
+}
+
+/** One step: births into free slots by spawn rank when `births` is set, then ageing and death by age. */
+function referenceStep(check: GpuSelfCheck, ref: Reference, births: boolean): void {
+  const n = check.capacity, { identities, ages, life } = ref;
+  const prefix = freePrefix(identities, n);
+  const freeTotal = prefix[n - 1];
+  const room = Math.max(0, check.limit - (n - freeTotal));
+  const accepted = births ? Math.min(check.commands[MAX_STREAMS * 4 - 1], room, freeTotal) : 0;
+  for (let i = 0; i < n; i++) {
+    const slot = identities[i * 4 + 2] === 0 ? commandFor(check.commands, prefix[i] - 1, accepted) : -1;
+    if (slot >= 0) bear(ref, check.commands, i, slot);
+    if (identities[i * 4 + 2] === 0) continue;
+    ages[i] = Math.fround(ages[i] + CHECK_DT);
+    if (ages[i] > life[i]) identities[i * 4 + 2] = 0;
+  }
+}
+
+/**
+ * The shader's integer rules for two steps, the first with births (simulate.vert `birth()` and the age
+ * death), applied in JavaScript to the fixture, so the expectations are checked against the rules rather
+ * than restated.
+ */
+function referenceSteps(check: GpuSelfCheck): { identities: Uint32Array; ages: Float32Array } {
+  const ref = initialReference(check);
+  referenceStep(check, ref, true);
+  referenceStep(check, ref, false);
+  return ref;
 }
 
 describe("buildGpuSelfCheck", () => {
@@ -67,17 +94,13 @@ describe("buildGpuSelfCheck", () => {
     const { u } = words(check);
     const before = (i: number) => u[i * 16 + 14];
     const after = (i: number) => Array.from(check.identities.subarray(i * 4, i * 4 + 4));
-    let free = 0, born = 0, firstStream = 0, deaths = 0;
-    for (let i = 0; i < 10000; i++) {
-      if (before(i) === 0) {
-        free++;
-        if (after(i)[2] === 1) {
-          born++;
-          if (after(i)[0] === 3) firstStream++;
-        }
-      } else if (after(i)[2] === 0) deaths++;
-    }
-    expect(born).toBe(free - 5);
+    const slots = Array.from({ length: 10000 }, (_, i) => i);
+    const free = slots.filter((i) => before(i) === 0);
+    const bornSlots = free.filter((i) => after(i)[2] === 1);
+    const born = bornSlots.length;
+    const firstStream = bornSlots.filter((i) => after(i)[0] === 3).length;
+    const deaths = slots.filter((i) => before(i) !== 0 && after(i)[2] === 0).length;
+    expect(born).toBe(free.length - 5);
     expect(firstStream).toBeGreaterThan(0);
     expect(firstStream).toBeLessThan(born);
     expect(check.limit).toBe(10000 - 5);
