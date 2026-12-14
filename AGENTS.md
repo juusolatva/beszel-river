@@ -121,10 +121,11 @@ These refactorings must not change behaviour:
 - In simulation and GPU accounting code, keep the order of floating-point operations, so results stay identical to the recorded runs.
 - Allocate nothing per frame.
 
-## Suggested ambient sound
+## Ambient sound
 
-- Consider optional ambient sound as a future addition to the river demo. If sound is added, include a visible, accessible volume slider with a mute option. Keep sound off until the visitor explicitly enables it.
-- Lower-end devices are an intended audience: assess audio CPU/power cost alongside animation, and keep the silent experience fully usable. This is a suggestion, not an implemented feature; specify the design in `docs/PLAN.md` before implementation.
+- Optional sound is designed in `docs/PLAN.md`, "Ambient sound (planned)" (milestone M9): a tracker-style engine whose instruments are synthesized from basic waveforms, driven by the river's eased state. The maintainer writes the composition and arrangement in the song format; agents build and maintain the engine and framework, and change a song only when asked.
+- Keep sound off until the visitor turns it on, with a visible, accessible volume slider and mute. Load no audio code before that. Read only the page's eased stream state, never frames.
+- Lower-end devices are an intended audience: no per-frame audio work, no `AudioWorklet` or convolution, and measure CPU with sound on against off on the X280 when the engine's cost changes.
 
 ## Git
 

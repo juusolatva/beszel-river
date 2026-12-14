@@ -339,6 +339,126 @@ Draft v1, implemented in M1. Each SSE event's `data` is one JSON object holding 
 
 The bridge rejects hub URLs with unsupported schemes or embedded credentials without logging the rejected value, rejects malformed JSON recipes without echoing file snippets, and deletes secret variables (`BESZEL_PASSWORD`, `BESZEL_TOKEN`, `STREAM_SALT`) from `process.env` once configuration is loaded. Log records escape CR/LF, HTTP error URLs omit userinfo, and error cause chains stop after five entries (including cycles).
 
+## Ambient sound (planned)
+
+Optional sound that the river's own state steers, built like an old tracker: short instrument samples synthesized from basic waveforms, played at pitch by playback rate, arranged in patterns of rows. This section specifies the engine and the song framework; the composition and arrangement are the maintainer's, written in the song format below. The first version ships a minimal placeholder song that exercises every feature.
+
+### Principles
+
+- **Off until asked.** The page loads silent, and nothing audio-related is downloaded or created until the visitor turns sound on. There is no autoplay and no remembered "on" state: every visit starts silent. The silent page must stay fully usable.
+- **No new data.** The sound reads only the page's eased stream state (`StreamSlot`, `StreamSet.offline`), never frames or anything from the bridge. It can reveal nothing the river does not already show, so the invariants need no change. Per-stream sound (panning at a band's centre, a voice per band) shows the number of bands, as the page already does.
+- **Cheap on low-end devices.** Synthesis runs once when sound is turned on. While playing, the audio thread mixes native nodes (`AudioBufferSourceNode`, `GainNode`, `StereoPannerNode`, `BiquadFilterNode`, `DelayNode`), and the main thread runs one scheduler tick about every 100 ms, outside the animation frame. No `AudioWorklet`, no `ConvolverNode`, no per-frame work.
+- **Repeatable.** Every random choice comes from a seeded generator (`?seed` makes a run repeatable, given the same stream state), so tests can assert exact event lists.
+
+### Controls
+
+- A small speaker button in the bottom-right corner, always present: a `<button>` with `aria-label="Sound"` and `aria-pressed`, keyboard operable, with a visible focus ring and an icon of at least 3:1 contrast against the black page (WCAG 1.4.11).
+- When sound is on, a volume slider shows next to it: an `<input type="range">` (0–100, `aria-label="Volume"`), with a perceptual curve (gain = (v/100)²). The button then mutes and unmutes; muting ramps the gain to zero and then suspends the context, so a muted page costs no audio processing.
+- The volume, not the on state, is kept in `localStorage` (`river.volume`).
+- `?nosound` hides the control entirely, for kiosks and embeds.
+- A hidden tab ramps down and suspends the context, as the `EventSource` closes then; showing it resumes. If the browser refuses to resume without a new gesture, the button shows sound as off, and the next press starts it again.
+- Without WebGL2 the page shows its note and no control: the sound follows the river's state.
+
+### Loading
+
+- `main.ts` imports only the control module (target: under 1 kB gzipped in the main chunk). Pressing the button creates the `AudioContext` inside the click handler, so the autoplay policy allows it, with `latencyHint: "playback"` (larger buffers, less power). It then loads the engine and song with a dynamic `import()`. That chunk is same-origin, so the Content-Security-Policy is unchanged, and `base: "./"` keeps its URL relative.
+- Instrument samples are rendered then, in plain TypeScript at the context's sample rate (pure functions on `Float32Array`s, testable in Node), into `AudioBuffer`s. The target is under 50 ms on the X280 for the whole song's instruments. Sound starts after the first scheduler tick; the button shows a pending state until then.
+
+### Engine
+
+- **Instruments** are sample recipes, rendered once:
+  - Oscillators: `sine`, `triangle`, `saw` and `square` with pulse width (band-limited with PolyBLEP), and `noise` (white, or pink-ish through a one-pole filter). Several can be layered, each with its own detune (cents), octave and level.
+  - Pitch envelope, for plucks and drums.
+  - A state-variable filter (low-, band- or high-pass) with resonance and its own cutoff envelope.
+  - An amplitude envelope: attack, decay, sustain level, then release over the sample's tail.
+  - Length, and optionally a loop region, crossfaded at render time so it loops without a click. Looped samples sustain until a note-off or the next note in their channel.
+  - A sample is rendered at one base note. Notes are played by `playbackRate = 2^((note − base) / 12)`, as in trackers, so pitch and length change together. An instrument may set a second base note, rendered too, for notes far from the first; that limits aliasing and duration change to about an octave either way.
+- **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its channel's bus. There are at most 32 voices; past that, the oldest one fades out over 10 ms. Nodes are created per note, a few per second, not per frame.
+- **Channels** (tracker tracks): each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send to the shared delay.
+- **Master:**
+  - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in rows) as the space.
+  - A `DynamicsCompressorNode` as a safety limiter.
+  - The volume gain, then the destination.
+- **Scheduler:**
+  - A `setTimeout` loop about every 100 ms schedules every row that starts within the next 0.5 s on the context clock. The margin outlasts the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music. The modulation values are read once per tick.
+  - Tempo changes apply from the next row, by accumulating row times, so they do not jump.
+  - Notes already scheduled keep their parameters. Channel and master parameters glide with `setTargetAtTime`, about a row long, so data changes never click.
+
+### Song format
+
+A song is a TypeScript module (`frontend/src/audio/songs/*.ts`) that exports a typed `Song`, so mistakes fail `npm run typecheck`. A unit test parses every pattern of every song and checks its references, so a typo in a row fails `npm test` with its pattern and row.
+
+- **Header:** base tempo in BPM, rows per beat, and the key, as a root note plus a scale. A scale lets patterns use scale degrees, so modulation can transpose or change mode without rewriting notes.
+- **Instruments:** the recipes above, by name.
+- **Channels:** name, default instrument, gain, filter cutoff, delay send and pan. Pan is fixed, or `stream`, which takes the band centre of the stream that triggered the note.
+- **Patterns:** a fixed number of rows (usually 64), one string per row with a cell per channel, in tracker notation:
+  - `C-4` or `D#3` is an absolute note; `1.4`, `5.3`, `b7.3` and the like are scale degrees with an octave. `===` is a note-off and `...` is empty.
+  - Then an optional instrument, a volume `v00`–`v64` and effects.
+  - Example cell: `C-4 pad v40 S30`.
+  - Effects are few and tracker-like:
+    - `Sxx`: delay send.
+    - `Pxx`: pan.
+    - `Gxx`: glide to the note over xx rows.
+    - `Rxx`: retrigger every xx ticks.
+    - `?xx`: chance, in percent.
+    - `@name`: a condition (below).
+- **Order list:** the sequence of patterns. An entry can be a choice between patterns, weighted or by condition, so the arrangement can branch on the river's state (a calmer section while flow is low, for example). It loops from a marked position.
+
+### Modulation
+
+Sources are computed once per scheduler tick from the stream slots. Totals and means are weighted by each slot's `presence × vitality`, so draining and down hosts fade out of the sound as they fade out of the river.
+
+| Source | From | Range |
+|---|---|---|
+| `flow`, `density`, `turbulence`, `heat` | weighted mean of the eased channels | 0..1 |
+| `pulse` | maximum eased pulse | 0..1 |
+| `life` | weighted sum of presence × vitality, saturating at 3 streams | 0..1 |
+| `offline` | `StreamSet.offline`, eased like vitality | 0..1 |
+| `lane0`–`lane5` | weighted mean filament activity, 0 without filaments | 0..1 |
+| `pulseHit` | event: a stream's pulse crosses 0.5 upwards, once per rise | its stream |
+
+A song binds sources to targets with an output range and a curve (`linear`, `exp`, `smooth`):
+
+- Targets:
+  - tempo, within the song's limits;
+  - per-channel gain, filter cutoff, delay send and note chance;
+  - master filter cutoff and delay feedback;
+  - transposition in scale degrees.
+- Conditions name a source and a threshold (`@flow>0.6`); a cell or an order entry with a false condition does not play.
+- A channel can be triggered by an event: `pulseHit` plays the channel's next note in its pattern column, quantized to the next row and panned to that stream's band.
+- `stream` notes are dealt round-robin among live streams in proportion to their spawn weight, so a busier band gets more of them, panned to it.
+
+### Code layout
+
+The DSP and sequencing logic are pure functions with tests in Node; only the engine and control touch Web Audio and the DOM.
+
+| File | Contents |
+|---|---|
+| `frontend/src/audio/control.ts` | The button and slider; creates the context on the first press and imports the engine. |
+| `frontend/src/audio/synth.ts` | Oscillators, filter and envelopes: renders an instrument recipe to `Float32Array`s. |
+| `frontend/src/audio/song.ts` | `Song` types, row parser and validation. |
+| `frontend/src/audio/sequencer.ts` | Song + modulation + time → note events (pure, seeded). |
+| `frontend/src/audio/modulation.ts` | `StreamSet` → sources; bindings → targets. |
+| `frontend/src/audio/engine.ts` | Web Audio graph, voices, scheduler, visibility. |
+| `frontend/src/audio/songs/placeholder.ts` | The placeholder song. |
+
+### Tests and checks
+
+- **Unit tests (vitest, Node):**
+  - Synthesis: pitch from zero crossings, peak below 1, a seamless loop region, length.
+  - Parser: every notation, errors that name the pattern and row.
+  - Sequencer: seeded event lists, conditions, chance, order-list branching, tempo changes.
+  - Modulation: weighting, `pulseHit` firing once per rise, offline.
+  - Engine against a fake `AudioContext` (like `fake-gl.ts`): scheduling ahead, the voice cap, glides, suspend when hidden or muted.
+  - Control against stubbed DOM: ARIA state, volume curve, `?nosound`.
+  - The coverage thresholds apply to `src/audio/` as to the rest.
+- **Real-audio check** in `browser-checks.mjs`: the engine renders 20 s of the placeholder song into an `OfflineAudioContext` with fixed modulation. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its row; and that muting leaves silence.
+- **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log).
+- **Device check:**
+  - Sound on versus off on the X280 on battery, in Firefox and Chrome. Measure browser CPU (`pidstat` over 5 min per run) and watch the `?debug` particle limit, which must not drop more with sound on.
+  - The maintainer listens on the X280 and the phone, for dropouts and for whether stutter gets worse.
+  - Acceptance is the maintainer's judgment, as for the GPU switch.
+
 ## Frontend performance implementation plan
 
 **Status: closed 2026-12-14 by user decision.** Since 1.1.0 the page simulates on the GPU and the CPU path is the fallback, so the remaining hardware runs for the CPU optimizations (Task 0's baseline and ledger, and the unticked acceptance items in Tasks 1, 2 and 6) are not planned. The unticked boxes below stay as a record of what was not measured. The GPU switch's acceptance is the live site ("The switch").
@@ -801,6 +921,14 @@ Commands and steps are in README, "Deployment".
 - [ ] **Screenshots.** The README screenshots in `docs/images/` (added on 24 October 2026 in 5d57094) no longer fully show how the river looks now. Replace them with new ones of the current version.
   - Done when: `river1.jpg` to `river4.jpg` show the current page from a real hub, in the format AGENTS.md gives for `docs/images/` (JPEG, 1280 px wide, metadata stripped), and the caption and alt texts under "Screenshots" in `README.md` describe what the new images show.
 
+- [ ] **M9 – Ambient sound.** The engine and song framework in "Ambient sound (planned)", with the placeholder song; the composition is the maintainer's.
+  - Done when:
+    - the page loads silent and downloads no audio code until the button is pressed;
+    - the placeholder song plays and follows `?demo` channel changes, an offline river and `pulseHit` events;
+    - the unit tests and the real-audio check pass;
+    - the main chunk grew by at most 1 kB gzipped;
+    - the X280 runs show the CPU cost with sound on and the maintainer accepts how it sounds and runs on the X280 and the phone.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -811,4 +939,5 @@ Commands and steps are in README, "Deployment".
 | 1 s polling load on agents. | Subscribe only while viewers are connected. |
 | Public `/stream` abuse. | The nginx configs' `limit_conn` per IPv4 address or IPv6 `/64` (Caddy has none built in); the bridge's global cap of 500 streams; payload is tiny; one upstream subscription regardless of viewers. |
 | A tampered published image. | Built only by the `publish` job from a commit that passed CI, with signed build provenance and an SBOM (`gh attestation verify`); `compose.yml` can still build from a checkout. |
+| Sound adds load or drops out on low-end devices. | Synthesis once at start, native nodes, a 32-voice cap, scheduling 0.5 s ahead of the main thread, a suspended context when muted or hidden; measured on the X280 before M9 is ticked. |
 | Recipe leaks via frontend code. | Mixing happens in the bridge; the frontend only knows channel → visual. |
