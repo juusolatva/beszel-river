@@ -47,6 +47,9 @@ const CHECKS = [
     pass: "result.windows.some((w) => w.slot < 0) && result.windows.filter((w) => w.slot < 0).every((w) => w.pass)" },
   { name: "replay-lifecycle", module: "/test/gpu-replay-lifecycle.browser.ts", call: "runGpuReplayLifecycleChecks()", seconds: 900 },
   { name: "self-check", module: "/test/gpu-self-check.browser.ts", call: "runGpuSelfCheckBrowserChecks()", seconds: 300 },
+  // The sound engine on an offline Web Audio context: audible, finite, below full scale, steered by a pulse
+  // hit and by the volume. No GPU needed; it renders 20 s of audio four times.
+  { name: "audio", module: "/test/audio.browser.ts", call: "runAudioBrowserChecks()", seconds: 300 },
 ];
 /** Result fields left out of the printed summary: per-window and per-step detail. */
 const BULKY = new Set(["windows", "transitions", "rotationCurve", "failedWindows", "results", "rng", "lastBirth"]);
