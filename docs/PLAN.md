@@ -341,7 +341,7 @@ The bridge rejects hub URLs with unsupported schemes or embedded credentials wit
 
 ## Ambient sound (planned)
 
-Optional sound that the river's own state steers, built like an old tracker: short instrument samples synthesized from basic waveforms, played at pitch by playback rate, arranged in patterns of rows. This section specifies the engine and the song framework; the composition and arrangement are the maintainer's, written in the song format below. The first version ships a minimal placeholder song that exercises every feature.
+Optional sound that the river's own state steers, with instruments made the way old trackers made them: short samples, here synthesized from basic waveforms, played at pitch by changing their playback rate. This section specifies the engine and the song framework; the composition and arrangement are the maintainer's, written in the song format below. The first version ships a minimal placeholder song that exercises every feature.
 
 ### Principles
 
@@ -373,36 +373,33 @@ Optional sound that the river's own state steers, built like an old tracker: sho
   - An amplitude envelope: attack, decay, sustain level, then release over the sample's tail.
   - Length, and optionally a loop region, crossfaded at render time so it loops without a click. Looped samples sustain until a note-off or the next note in their channel.
   - A sample is rendered at one base note. Notes are played by `playbackRate = 2^((note − base) / 12)`, as in trackers, so pitch and length change together. An instrument may set a second base note, rendered too, for notes far from the first; that limits aliasing and duration change to about an octave either way.
-- **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its channel's bus. There are at most 32 voices; past that, the oldest one fades out over 10 ms. Nodes are created per note, a few per second, not per frame.
-- **Channels** (tracker tracks): each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send to the shared delay.
+- **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its part's bus. There are at most 32 voices; past that, the oldest one fades out over 10 ms. Nodes are created per note, a few per second, not per frame.
+- **Parts:** each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send to the shared delay.
 - **Master:**
-  - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in rows) as the space.
+  - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in steps) as the space.
   - A `DynamicsCompressorNode` as a safety limiter.
   - The volume gain, then the destination.
 - **Scheduler:**
-  - A `setTimeout` loop about every 100 ms schedules every row that starts within the next 0.5 s on the context clock. The margin outlasts the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music. The modulation values are read once per tick.
-  - Tempo changes apply from the next row, by accumulating row times, so they do not jump.
-  - Notes already scheduled keep their parameters. Channel and master parameters glide with `setTargetAtTime`, about a row long, so data changes never click.
+  - A `setTimeout` loop about every 100 ms schedules every note that starts within the next 0.5 s on the context clock. The margin outlasts the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music. The modulation values are read once per tick.
+  - Tempo changes apply from the next step, by accumulating step times, so they do not jump.
+  - Notes already scheduled keep their parameters. Channel and master parameters glide with `setTargetAtTime`, over about one step, so data changes never click.
 
 ### Song format
 
-A song is a TypeScript module (`frontend/src/audio/songs/*.ts`) that exports a typed `Song`, so mistakes fail `npm run typecheck`. A unit test parses every pattern of every song and checks its references, so a typo in a row fails `npm test` with its pattern and row.
+A song is plain typed data in a TypeScript module (`frontend/src/audio/songs/*.ts`) that exports a `Song`, so most mistakes fail `npm run typecheck`. A unit test validates every song: note names, references to instruments and parts, and timing within a phrase. An error names the part and the note.
 
-- **Header:** base tempo in BPM, rows per beat, and the key, as a root note plus a scale. A scale lets patterns use scale degrees, so modulation can transpose or change mode without rewriting notes.
+- **Header:**
+  - The base tempo in BPM and the steps per beat (the time grid).
+  - The key, as a root note plus a scale. Notes can be scale degrees, so modulation can transpose or change mode without rewriting them.
 - **Instruments:** the recipes above, by name.
-- **Channels:** name, default instrument, gain, filter cutoff, delay send and pan. Pan is fixed, or `stream`, which takes the band centre of the stream that triggered the note.
-- **Patterns:** a fixed number of rows (usually 64), one string per row with a cell per channel, in tracker notation:
-  - `C-4` or `D#3` is an absolute note; `1.4`, `5.3`, `b7.3` and the like are scale degrees with an octave. `===` is a note-off and `...` is empty.
-  - Then an optional instrument, a volume `v00`–`v64` and effects.
-  - Example cell: `C-4 pad v40 S30`.
-  - Effects are few and tracker-like:
-    - `Sxx`: delay send.
-    - `Pxx`: pan.
-    - `Gxx`: glide to the note over xx rows.
-    - `Rxx`: retrigger every xx ticks.
-    - `?xx`: chance, in percent.
-    - `@name`: a condition (below).
-- **Order list:** the sequence of patterns. An entry can be a choice between patterns, weighted or by condition, so the arrangement can branch on the river's state (a calmer section while flow is low, for example). It loops from a marked position.
+- **Parts** (one per layer, such as pad, bass or melody):
+  - default instrument, gain, filter cutoff, delay send and pan;
+  - pan is fixed, or `stream`, the band centre of the stream the note belongs to.
+- **Phrases:** lists of notes. Each note has:
+  - a start in steps and a length;
+  - a pitch, as a name (`"D4"`) or a scale degree with an octave (`{ degree: 5, octave: 3 }`);
+  - optionally an instrument, a velocity, a delay send, a pan, a glide from the previous note, a chance and a condition (below).
+- **Arrangement:** a sequence of sections, each assigning a phrase (or none) to each part for a number of bars. An entry can be a choice between sections, weighted or by condition, so the arrangement can branch on the river's state (a calmer section while flow is low, for example). It loops from a marked entry.
 
 ### Modulation
 
@@ -421,11 +418,11 @@ A song binds sources to targets with an output range and a curve (`linear`, `exp
 
 - Targets:
   - tempo, within the song's limits;
-  - per-channel gain, filter cutoff, delay send and note chance;
+  - per-part gain, filter cutoff, delay send and note chance;
   - master filter cutoff and delay feedback;
   - transposition in scale degrees.
-- Conditions name a source and a threshold (`@flow>0.6`); a cell or an order entry with a false condition does not play.
-- A channel can be triggered by an event: `pulseHit` plays the channel's next note in its pattern column, quantized to the next row and panned to that stream's band.
+- Conditions name a source, a comparison and a threshold (`{ source: "flow", above: 0.6 }`); a note or an arrangement entry whose condition is false does not play.
+- A part can be triggered by an event: `pulseHit` plays the part's next note in its phrase, quantized to the next step and panned to that stream's band.
 - `stream` notes are dealt round-robin among live streams in proportion to their spawn weight, so a busier band gets more of them, panned to it.
 
 ### Code layout
@@ -436,7 +433,7 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
 |---|---|
 | `frontend/src/audio/control.ts` | The button and slider; creates the context on the first press and imports the engine. |
 | `frontend/src/audio/synth.ts` | Oscillators, filter and envelopes: renders an instrument recipe to `Float32Array`s. |
-| `frontend/src/audio/song.ts` | `Song` types, row parser and validation. |
+| `frontend/src/audio/song.ts` | `Song` types and validation. |
 | `frontend/src/audio/sequencer.ts` | Song + modulation + time → note events (pure, seeded). |
 | `frontend/src/audio/modulation.ts` | `StreamSet` → sources; bindings → targets. |
 | `frontend/src/audio/engine.ts` | Web Audio graph, voices, scheduler, visibility. |
@@ -446,13 +443,13 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
 
 - **Unit tests (vitest, Node):**
   - Synthesis: pitch from zero crossings, peak below 1, a seamless loop region, length.
-  - Parser: every notation, errors that name the pattern and row.
-  - Sequencer: seeded event lists, conditions, chance, order-list branching, tempo changes.
+  - Song validation: note names and degrees, references, errors that name the part and note.
+  - Sequencer: seeded event lists, conditions, chance, order-list branching, tempo changes, scale degrees and transposition.
   - Modulation: weighting, `pulseHit` firing once per rise, offline.
   - Engine against a fake `AudioContext` (like `fake-gl.ts`): scheduling ahead, the voice cap, glides, suspend when hidden or muted.
   - Control against stubbed DOM: ARIA state, volume curve, `?nosound`.
   - The coverage thresholds apply to `src/audio/` as to the rest.
-- **Real-audio check** in `browser-checks.mjs`: the engine renders 20 s of the placeholder song into an `OfflineAudioContext` with fixed modulation. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its row; and that muting leaves silence.
+- **Real-audio check** in `browser-checks.mjs`: the engine renders 20 s of the placeholder song into an `OfflineAudioContext` with fixed modulation. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its step; and that muting leaves silence.
 - **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log).
 - **Device check:**
   - Sound on versus off on the X280 on battery, in Firefox and Chrome. Measure browser CPU (`pidstat` over 5 min per run) and watch the `?debug` particle limit, which must not drop more with sound on.
