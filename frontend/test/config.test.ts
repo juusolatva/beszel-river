@@ -16,9 +16,15 @@ describe("readConfig", () => {
       debug: false,
       cpu: false,
       scale: 1,
+      sound: true,
     });
     expect(config.seed).toBeGreaterThanOrEqual(0);
     expect(config.seed).toBeLessThanOrEqual(2 ** 31);
+  });
+
+  it("hides the sound control with ?nosound", () => {
+    expect(readConfig("?nosound", noMedia).sound).toBe(false);
+    expect(readConfig("?sound", noMedia).sound).toBe(true);
   });
 
   it("scales budget and motion for coarse pointers and reduced motion", () => {
@@ -55,6 +61,7 @@ describe("readConfig", () => {
       debug: true,
       cpu: true,
       scale: 0.5,
+      sound: true,
     });
     // `?gpu` opted in before the GPU became the default; old links keep working and change nothing.
     expect(readConfig("?gpu&seed=1", noMedia)).toEqual(readConfig("?seed=1", noMedia));

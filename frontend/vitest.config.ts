@@ -14,7 +14,7 @@ export default defineConfig({
       // src/debug/ only build the page and still appear in the report.
       thresholds: {
         "src/config.ts": { statements: 90, branches: 80, functions: 90, lines: 90 },
-        "src/{render,sim,source,util}/**": { statements: 90, branches: 80, functions: 90, lines: 90 },
+        "src/{render,sim,source,util,audio}/**": { statements: 90, branches: 80, functions: 90, lines: 90 },
       },
     },
   },

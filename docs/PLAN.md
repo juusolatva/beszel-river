@@ -113,6 +113,8 @@ frontend/
     render/gpu-particle-drawer.ts draws particles straight from the GPU state
     render/shaders/           GLSL, including OKLCH → sRGB
     debug/panel.ts            ?debug panel: channel sliders, stats
+    audio/                    optional sound: control (main chunk), live entry, engine, sequencer,
+                              modulation, synth, song format and validation, songs/
     util/math.ts              PRNG, easing, small helpers
   test/                       vitest unit tests; fake-gl.ts is a recording WebGL2 stand-in; *.browser.ts
                               real-shader checks, run by browser-checks.mjs
@@ -339,9 +341,11 @@ Draft v1, implemented in M1. Each SSE event's `data` is one JSON object holding 
 
 The bridge rejects hub URLs with unsupported schemes or embedded credentials without logging the rejected value, rejects malformed JSON recipes without echoing file snippets, and deletes secret variables (`BESZEL_PASSWORD`, `BESZEL_TOKEN`, `STREAM_SALT`) from `process.env` once configuration is loaded. Log records escape CR/LF, HTTP error URLs omit userinfo, and error cause chains stop after five entries (including cycles).
 
-## Ambient sound (planned)
+## Ambient sound
 
 Optional sound that the river's own state steers, with instruments made the way old trackers made them: short samples, here synthesized from basic waveforms, played at pitch by changing their playback rate. This section specifies the engine and the song framework; the composition and arrangement are the maintainer's, written in the song format below. The first version ships a minimal placeholder song that exercises every feature.
+
+Status: the engine, framework, control and placeholder song are implemented (milestone M9); the device check below is open.
 
 ### Principles
 
@@ -363,8 +367,10 @@ Optional sound that the river's own state steers, with instruments made the way 
 
 - `main.ts` imports only the control module: the button, the slider and the click handler, with no engine code (target: under 1 kB gzipped in the main chunk). Pressing the button creates the `AudioContext` inside the click handler, so the autoplay policy allows it, with `latencyHint: "playback"` (larger buffers, less power). It then loads the engine and song with a dynamic `import()`. That chunk is same-origin, so the Content-Security-Policy is unchanged, and `base: "./"` keeps its URL relative.
 - Start-up is single-flight: one start at a time. After each asynchronous step (the import, synthesis), the control checks whether the visitor still wants sound. If the visitor pressed the button again in the meantime, it closes the context and drops the engine, so sound never starts after being turned off.
-- If the import fails, the control closes the context, shows sound as off with the label "Sound unavailable, reload the page", and logs a console warning; the next press tries again. A page left open across a deployment asks for a chunk name the new build no longer serves, and the container keeps only the current build.
-- Instrument samples are rendered then, in plain TypeScript at the context's sample rate (pure functions on `Float32Array`s, testable in Node), into `AudioBuffer`s. The target is under 50 ms on the X280 for the whole song's instruments. Sound starts after the first scheduler tick; the button shows a pending state until then.
+- If the import or start fails, the control closes the context, shows sound as off with the label "Sound unavailable, press to retry", and logs a console warning; the next press tries again. A start the visitor cancelled is not shown as a failure. A visually hidden `role="status"` region announces "Sound on", "Sound off" and the failure. A page left open across a deployment asks for a chunk name the new build no longer serves, and the container keeps only the current build.
+- Instrument samples are rendered then, in plain TypeScript at the context's sample rate (pure functions on `Float32Array`s, testable in Node), into `AudioBuffer`s, one instrument per task with a yield between them, so the river keeps drawing and a cancelling press stops the work. The placeholder's six instruments take about 66 ms together at 48 kHz in Node (warm); the target was 50 ms in one block, which per-instrument tasks make moot. Only the `AudioBuffer`s are kept. Sound starts after the first scheduler tick; the button shows a pending state (`aria-busy`) until then.
+- The click handler also calls `resume()` synchronously, on the first press and on unmute, for browsers that start a context suspended. If the context is not running 1 s after a start or a resume, the control shows sound as off.
+- The main chunk has no Vite preload helper: the sound chunk has no static dependencies to preload, so `vite.config.ts` turns `modulePreload` off and a small build plugin replaces the helper with a plain call (about 1 kB gzipped saved).
 
 ### Engine
 
@@ -372,18 +378,19 @@ Optional sound that the river's own state steers, with instruments made the way 
   - Oscillators: `sine`, `triangle`, `saw` and `square` with pulse width (band-limited with PolyBLEP), and `noise` (white, or pink-ish through a one-pole filter). Several can be layered, each with its own detune (cents), octave and level.
   - Pitch envelope, for plucks and drums.
   - A state-variable filter (low-, band- or high-pass) with resonance and its own cutoff envelope.
-  - An amplitude envelope: attack, decay, sustain level, then release over the sample's tail.
-  - Length, and optionally a loop region, crossfaded at render time so it loops without a click. A looped sample sustains for its note's length, then releases.
+  - An amplitude envelope: attack, decay, sustain level, then release over the sample's tail. A one-shot's release is at least 2 ms, so it ends at zero, and at most half its length, so it is never silent.
+  - A sample whose peak exceeds 0.98 (a resonant filter can) is scaled down to 0.98 as a whole, rather than clipped; a non-finite value resets the filter.
+  - Length, and optionally a loop region, crossfaded at render time so it loops without a click. A loop must start at 0.01 s or later, so the crossfade has audio before it to blend in. A looped sample sustains for its note's length, then releases.
   - A sample is rendered at one base note. Notes are played by `playbackRate = 2^((note − base) / 12)`, as in trackers, so pitch and length change together. An instrument may set a second base note, rendered too, for notes far from the first; that limits aliasing and duration change to about an octave either way.
 - **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its part's bus. Every source gets a `stop()` time when it is scheduled: the end of its sample, or for a looped one its note's end plus the release. There are at most 32 voices; past that, the oldest one fades out over 10 ms and its source is stopped when the fade ends, so it leaves the voice set and the audio graph. Nodes are created per note, a few per second, not per frame.
-- **Parts:** each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send to the shared delay.
+- **Parts:** each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send bus to the shared delay whose gain follows the part's gain, so a faded part stops echoing too. A note's send level comes from the note or the part's bound send.
 - **Master:**
   - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in steps) as the space. Its feedback is clamped to 0.85, whatever a song or binding asks for, so echoes always die away.
   - A `DynamicsCompressorNode` as a safety limiter.
   - The volume gain, then the destination.
 - **Scheduler:**
   - The sequencer has no timer of its own. It keeps the position it has scheduled through, the next unscheduled step and that step's time on the context clock. `scheduleUntil(time)` schedules each step from there up to `time` once, then moves the position on.
-  - Live, a `setTimeout` loop about every 100 ms reads the modulation values and calls `scheduleUntil(currentTime + 0.3)`. The 0.3 s horizon outlasts a 100 ms tick plus the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music.
+  - Live, a `setTimeout` loop about every 100 ms reads the modulation values and calls `scheduleUntil(currentTime + 0.3)`. It stops while the context is not running (muted, hidden) and restarts after a resume, from the current time and the same place in the arrangement. An error in a tick is logged once and stops the loop. The 0.3 s horizon outlasts a 100 ms tick plus the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music.
   - The offline check calls `scheduleUntil` itself, ahead of rendering (below).
   - Latency: part and master parameters (gain, filter, delay) follow modulation at once, gliding with `setTargetAtTime` over about one step so changes never click. Note choices (conditions, chance, `pulseHit`) take effect from the first unscheduled step, at most 0.3 s ahead, on top of the context's output latency.
   - Tempo changes also apply from the first unscheduled step, by accumulating step times, so they do not jump. Notes already scheduled keep their times and parameters.
@@ -436,6 +443,7 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
 | File | Contents |
 |---|---|
 | `frontend/src/audio/control.ts` | The button and slider; creates the context on the first press and imports the engine. |
+| `frontend/src/audio/live.ts` | The lazily loaded entry: renders the samples, runs the scheduler loop, mute and visibility. |
 | `frontend/src/audio/synth.ts` | Oscillators, filter and envelopes: renders an instrument recipe to `Float32Array`s. |
 | `frontend/src/audio/song.ts` | `Song` types and validation. |
 | `frontend/src/audio/sequencer.ts` | Song + modulation + time → note events (pure, seeded). |
@@ -454,7 +462,7 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
   - Control against stubbed DOM: ARIA state, volume curve, `?nosound`.
   - The coverage thresholds apply to `src/audio/` as to the rest.
 - **Real-audio check** in `browser-checks.mjs`: the engine builds its graph on an `OfflineAudioContext`, schedules 20 s of the placeholder song with `scheduleUntil(20)` and fixed modulation before rendering, then renders. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its step; and that muting leaves silence.
-- **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log).
+- **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log). Measured: 24 090 B against 23 382 B on `main` (+708 B); the `live` chunk is 7.5 kB gzipped. Headless Chrome against the bridge with its security headers fetched `live-*.js` only after the press, created no `AudioContext` before it, ran the context with `latencyHint: "playback"`, suspended it on mute and resumed it on unmute, with no CSP errors.
 - **Device check:**
   - Sound on versus off on the X280 on battery, in Firefox and Chrome. Measure browser CPU (`pidstat` over 5 min per run) and watch the `?debug` particle limit, which must not drop more with sound on.
   - The maintainer listens on the X280 and the phone, for dropouts and for whether stutter gets worse.
@@ -922,7 +930,7 @@ Commands and steps are in README, "Deployment".
 - [ ] **Screenshots.** The README screenshots in `docs/images/` (added on 24 October 2026 in 5d57094) no longer fully show how the river looks now. Replace them with new ones of the current version.
   - Done when: `river1.jpg` to `river4.jpg` show the current page from a real hub, in the format AGENTS.md gives for `docs/images/` (JPEG, 1280 px wide, metadata stripped), and the caption and alt texts under "Screenshots" in `README.md` describe what the new images show.
 
-- [ ] **M9 – Ambient sound.** The engine and song framework in "Ambient sound (planned)", with the placeholder song; the composition is the maintainer's.
+- [ ] **M9 – Ambient sound.** The engine and song framework in "Ambient sound", with the placeholder song; the composition is the maintainer's.
   - Done when:
     - the page loads silent and downloads no audio code until the button is pressed;
     - the placeholder song plays and follows `?demo` channel changes, an offline river and `pulseHit` events;

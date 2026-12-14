@@ -7,6 +7,7 @@ import { ParticleBudget } from "./sim/budget";
 import { FlowField } from "./sim/noise";
 import { ParticleSystem } from "./sim/particles";
 import { StreamSet } from "./sim/streams";
+import { mountSoundControl } from "./audio/control";
 import { DemoSource } from "./source/demo";
 import type { FrameSource } from "./source/source";
 import { StreamSource } from "./source/stream";
@@ -15,6 +16,16 @@ import { ease, mulberry32 } from "./util/math";
 /** Without a connection for this long, the river shows no live data: every stream dries up. */
 const OFFLINE_AFTER_MS = 20_000;
 
+/** The page's `localStorage`, or null: reading the property itself throws when storage is blocked (privacy settings, sandboxed frames). */
+function storageOrNull(): Storage | null {
+  try {
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+// Seeds derive from `config.seed`: +0 the flow field, +1 the particles, +2 the demo frames, +3 the sound.
 const config = readConfig(location.search, (query) => matchMedia(query).matches);
 const canvas = document.querySelector<HTMLCanvasElement>("#river");
 const gl = canvas?.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "high-performance" });
@@ -98,6 +109,18 @@ addEventListener("resize", resize);
 resize();
 
 if (config.debug) mountDebugPanel(debug, stats);
+
+// Silent until asked: this only adds the button; the engine is a separate chunk loaded on the first press.
+if (config.sound) {
+  mountSoundControl({
+    document,
+    storage: storageOrNull(),
+    load: () => import("./audio/live"),
+    streams,
+    aspect: () => aspect,
+    seed: config.seed + 3,
+  });
+}
 
 let last: number | undefined;
 let t = 0;
