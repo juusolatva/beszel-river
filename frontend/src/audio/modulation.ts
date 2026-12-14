@@ -1,10 +1,13 @@
 import { LOOK } from "../config";
-import { FILAMENTS, type StreamSet } from "../sim/streams";
+import { FILAMENTS, type StreamSet, type StreamSlot } from "../sim/streams";
 import { clamp, ease, lerp } from "../util/math";
 import { MAX_DELAY_FEEDBACK, type Binding, type Condition, type Song, type SourceName } from "./song";
 
 /** Every source a song can bind to or test, in the order of `SourceName`. */
 export const SOURCE_NAMES: readonly SourceName[] = ["flow", "density", "turbulence", "heat", "pulse", "life", "offline", "lane0", "lane1", "lane2", "lane3", "lane4", "lane5"];
+
+/** The sources a silent read repeats: everything but the live ones. */
+const HELD_NAMES = SOURCE_NAMES.filter((name) => name !== "pulse" && name !== "life" && name !== "offline");
 
 /** Total weight below which there are no live streams: means hold and `life` is 0. */
 const MIN_WEIGHT = 0.001;
@@ -51,9 +54,7 @@ export class ModulationReader {
     const values = { ...this.held };
     const voices: StreamVoice[] = [];
     const hits: number[] = [];
-    const lanes = new Array<number>(FILAMENTS).fill(0);
-    let total = 0;
-    let flow = 0, density = 0, turbulence = 0, heat = 0, pulse = 0;
+    const sums = newSums();
 
     streams.slots.forEach((slot, index) => {
       if (!slot.used) {
@@ -61,52 +62,87 @@ export class ModulationReader {
         return;
       }
       const w = slot.presence * slot.vitality;
-      // A fresh claim starts armed with a previous pulse of 0.
-      if (this.claims[index] !== slot.claimVersion) {
-        this.claims[index] = slot.claimVersion;
-        this.pulses[index] = 0;
-        this.armed[index] = true;
-      }
-      const previous = this.pulses[index];
-      this.pulses[index] = slot.pulse;
-      if (slot.pulse < HIT_OFF) this.armed[index] = true;
+      const previous = this.trackPulse(slot, index);
       if (w <= MIN_WEIGHT) return;
 
       const pan = panOf(slot.center, aspect);
-      if (this.armed[index] && previous <= HIT_ON && slot.pulse > HIT_ON) {
+      if (this.armed[index] && risesThroughHit(previous, slot.pulse)) {
         hits.push(pan);
         this.armed[index] = false;
       }
-      total += w;
-      flow += w * slot.flow;
-      density += w * slot.density;
-      turbulence += w * slot.turbulence;
-      heat += w * slot.heat;
-      pulse = Math.max(pulse, slot.pulse);
-      for (let j = 0; j < FILAMENTS; j++) lanes[j] += w * slot.filaments[j] * slot.filamentMix;
+      accumulate(sums, slot, w);
       voices.push({ pan, weight: slot.vitality * slot.shareWeight });
     });
 
-    if (total >= MIN_WEIGHT) {
-      values.flow = flow / total;
-      values.density = density / total;
-      values.turbulence = turbulence / total;
-      values.heat = heat / total;
-      for (let j = 0; j < FILAMENTS; j++) values[`lane${j}` as SourceName] = lanes[j] / total;
-      values.pulse = pulse;
-      values.life = Math.min(1, total / LIFE_STREAMS);
-    } else {
-      values.pulse = 0;
-      values.life = 0;
-    }
+    writeSources(values, sums);
     // Held means and lanes are what the next silent read repeats.
-    for (const name of SOURCE_NAMES) if (name !== "pulse" && name !== "life" && name !== "offline") this.held[name] = values[name];
+    for (const name of HELD_NAMES) this.held[name] = values[name];
 
     this.offline = ease(this.offline, streams.offline ? 1 : 0, LOOK.tau.vitality, dt);
     values.offline = this.offline;
     for (const name of SOURCE_NAMES) values[name] = clamp(values[name], 0, 1);
     return { values, hits, streams: voices };
   }
+
+  /** Records the slot's pulse for hit detection and returns the previous one; a fresh claim starts armed with a previous pulse of 0. */
+  private trackPulse(slot: StreamSlot, index: number): number {
+    if (this.claims[index] !== slot.claimVersion) {
+      this.claims[index] = slot.claimVersion;
+      this.pulses[index] = 0;
+      this.armed[index] = true;
+    }
+    const previous = this.pulses[index];
+    this.pulses[index] = slot.pulse;
+    if (slot.pulse < HIT_OFF) this.armed[index] = true;
+    return previous;
+  }
+}
+
+/** Weighted sums over the live streams of one read. */
+interface Sums {
+  total: number;
+  flow: number;
+  density: number;
+  turbulence: number;
+  heat: number;
+  pulse: number;
+  lanes: number[];
+}
+
+function newSums(): Sums {
+  return { total: 0, flow: 0, density: 0, turbulence: 0, heat: 0, pulse: 0, lanes: new Array<number>(FILAMENTS).fill(0) };
+}
+
+/** True when the pulse crosses `HIT_ON` upwards. */
+function risesThroughHit(previous: number, pulse: number): boolean {
+  return previous <= HIT_ON && pulse > HIT_ON;
+}
+
+function accumulate(sums: Sums, slot: StreamSlot, w: number): void {
+  sums.total += w;
+  sums.flow += w * slot.flow;
+  sums.density += w * slot.density;
+  sums.turbulence += w * slot.turbulence;
+  sums.heat += w * slot.heat;
+  sums.pulse = Math.max(sums.pulse, slot.pulse);
+  for (let j = 0; j < FILAMENTS; j++) sums.lanes[j] += w * slot.filaments[j] * slot.filamentMix;
+}
+
+/** Weighted means with live streams; without them the means stay as held, and `pulse` and `life` drop to 0. */
+function writeSources(values: Record<SourceName, number>, sums: Sums): void {
+  const { total } = sums;
+  if (!(total >= MIN_WEIGHT)) {
+    values.pulse = 0;
+    values.life = 0;
+    return;
+  }
+  values.flow = sums.flow / total;
+  values.density = sums.density / total;
+  values.turbulence = sums.turbulence / total;
+  values.heat = sums.heat / total;
+  for (let j = 0; j < FILAMENTS; j++) values[`lane${j}` as SourceName] = sums.lanes[j] / total;
+  values.pulse = sums.pulse;
+  values.life = Math.min(1, total / LIFE_STREAMS);
 }
 
 /** -1..1 from a band centre in world units. */

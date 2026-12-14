@@ -2,7 +2,7 @@
  * Instrument synthesis: pure functions on `Float32Array`s (docs/PLAN.md, "Ambient sound"), run once when
  * sound is turned on. No Web Audio API is used, so everything here runs and is tested in Node.
  */
-import type { Envelope, Instrument, OscillatorLayer } from "./song";
+import type { Envelope, FilterSpec, Instrument, OscillatorLayer, PitchEnvelope } from "./song";
 import { noteNumber } from "./song";
 import type { Random } from "../util/math";
 
@@ -92,37 +92,38 @@ interface Voice {
   noiseState: number;
 }
 
-function oscillate(v: Voice, dt: number, random: Random): number {
-  const layer = v.layer;
-  const p = v.phase;
-  let out: number;
-  switch (layer.wave) {
+function squareWave(layer: OscillatorLayer, p: number, dt: number): number {
+  const pw = layer.pulseWidth ?? 0.5;
+  let q = p - pw;
+  if (q < 0) q += 1;
+  return (p < pw ? 1 : -1) + polyBlep(p, dt) - polyBlep(q, dt);
+}
+
+function noiseWave(v: Voice, random: Random): number {
+  const white = random() * 2 - 1;
+  if (!v.layer.pink) return white;
+  v.noiseState += PINK_POLE * (white - v.noiseState);
+  return v.noiseState * PINK_NORMALIZE;
+}
+
+function waveAt(v: Voice, p: number, dt: number, random: Random): number {
+  switch (v.layer.wave) {
     case "sine":
-      out = Math.sin(2 * Math.PI * p);
-      break;
+      return Math.sin(2 * Math.PI * p);
     case "triangle":
-      out = 4 * Math.abs(p - Math.floor(p + 0.5)) - 1;
-      break;
+      return 4 * Math.abs(p - Math.floor(p + 0.5)) - 1;
     case "saw":
-      out = 2 * p - 1 - polyBlep(p, dt);
-      break;
-    case "square": {
-      const pw = layer.pulseWidth ?? 0.5;
-      let q = p - pw;
-      if (q < 0) q += 1;
-      out = (p < pw ? 1 : -1) + polyBlep(p, dt) - polyBlep(q, dt);
-      break;
-    }
-    default: {
-      const white = random() * 2 - 1;
-      if (layer.pink) {
-        v.noiseState += PINK_POLE * (white - v.noiseState);
-        out = v.noiseState * PINK_NORMALIZE;
-      } else {
-        out = white;
-      }
-    }
+      return 2 * p - 1 - polyBlep(p, dt);
+    case "square":
+      return squareWave(v.layer, p, dt);
+    default:
+      return noiseWave(v, random);
   }
+}
+
+function oscillate(v: Voice, dt: number, random: Random): number {
+  const p = v.phase;
+  const out = waveAt(v, p, dt, random);
   const next = p + dt;
   v.phase = next >= 1 ? next - 1 : next;
   return out;
@@ -191,70 +192,151 @@ function crossfadeLoop(data: Float32Array, loopStart: number, loopEnd: number, s
   }
 }
 
-function renderAt(instrument: Instrument, baseName: string, sampleRate: number, random: Random): RenderedSample {
-  const length = Math.round(instrument.length * sampleRate);
-  const baseNote = noteNumber(baseName);
-  const loop = instrument.loop;
-  let loopStart = 0;
-  let loopEnd = 0;
-  if (loop) {
-    if (!(loop.start >= MIN_LOOP_START && loop.start < loop.end && loop.end <= instrument.length)) {
-      throw new Error(`loop ${loop.start}..${loop.end} must satisfy ${MIN_LOOP_START} <= start < end <= length (${instrument.length})`);
-    }
-    loopStart = Math.min(length - 1, Math.round(loop.start * sampleRate));
-    loopEnd = Math.min(length, Math.round(loop.end * sampleRate));
-  }
-  const looped = loop !== undefined;
+function isValidLoop(loop: { start: number; end: number }, length: number): boolean {
+  const startsLateEnough = loop.start >= MIN_LOOP_START;
+  return startsLateEnough && loop.start < loop.end && loop.end <= length;
+}
 
-  const voices = createVoices(instrument, baseNote);
+/** Validates the loop and converts it to sample indices; `undefined` for a one-shot. */
+function loopRegion(instrument: Instrument, length: number, sampleRate: number): { start: number; end: number } | undefined {
+  const loop = instrument.loop;
+  if (!loop) return undefined;
+  if (!isValidLoop(loop, instrument.length)) {
+    throw new Error(`loop ${loop.start}..${loop.end} must satisfy ${MIN_LOOP_START} <= start < end <= length (${instrument.length})`);
+  }
+  return {
+    start: Math.min(length - 1, Math.round(loop.start * sampleRate)),
+    end: Math.min(length, Math.round(loop.end * sampleRate)),
+  };
+}
+
+/** The voices' combined gain: the instrument's own, scaled down when the layer levels sum above 1. */
+function outputGain(instrument: Instrument, voices: readonly Voice[]): number {
   let levelSum = 0;
   for (const v of voices) levelSum += v.level;
   const mixScale = levelSum > 1 ? 1 / levelSum : 1;
-  const gain = (instrument.gain ?? 1) * mixScale;
+  return (instrument.gain ?? 1) * mixScale;
+}
 
-  const pitch = instrument.pitch;
-  const pitchDecay = pitch ? Math.exp(-1 / (pitch.time * sampleRate)) : 1;
-  let pitchSemis = pitch ? pitch.semitones : 0;
+/** The pitch envelope's frequency ratio per sample; 1 throughout when the instrument has none. */
+class PitchGlide {
+  private semis: number;
+  private readonly decay: number;
 
-  const spec = instrument.filter;
-  const filter = spec ? new StateVariableFilter(spec.type, spec.resonance ?? 0.707) : undefined;
-  const filterOctaves = spec?.envelope ? (spec.envelopeOctaves ?? 0) : 0;
-  if (spec && filter) filter.setCutoff(spec.cutoff, sampleRate);
+  constructor(
+    private readonly pitch: PitchEnvelope | undefined,
+    sampleRate: number,
+  ) {
+    this.decay = pitch ? Math.exp(-1 / (pitch.time * sampleRate)) : 1;
+    this.semis = pitch ? pitch.semitones : 0;
+  }
 
-  const ampEnv = createEnvelope(instrument.amp, instrument.length, looped);
-  const filterEnv = spec?.envelope && filterOctaves !== 0 ? createEnvelope(spec.envelope, instrument.length, looped) : undefined;
-  const data = new Float32Array(length);
+  next(): number {
+    if (!this.pitch) return 1;
+    const mul = Math.exp(LN2_12 * this.semis);
+    this.semis *= this.decay;
+    return mul;
+  }
+}
+
+/** The instrument's filter and, if its envelope moves the cutoff, the envelope that does it. */
+class FilterStage {
+  private readonly filter: StateVariableFilter;
+  private readonly env: EnvelopeCurve | undefined;
+  private readonly octaves: number;
+
+  constructor(
+    private readonly spec: FilterSpec,
+    private readonly sampleRate: number,
+    length: number,
+    looped: boolean,
+  ) {
+    this.filter = new StateVariableFilter(spec.type, spec.resonance ?? 0.707);
+    this.octaves = spec.envelope ? (spec.envelopeOctaves ?? 0) : 0;
+    this.filter.setCutoff(spec.cutoff, sampleRate);
+    this.env = spec.envelope && this.octaves !== 0 ? createEnvelope(spec.envelope, length, looped) : undefined;
+  }
+
+  /** Moves the cutoff along the envelope; the coefficients are only recomputed every `FILTER_BLOCK` samples. */
+  update(i: number, invRate: number): void {
+    if (this.env && i % FILTER_BLOCK === 0) {
+      this.filter.setCutoff(this.spec.cutoff * 2 ** (this.octaves * this.env.at(i * invRate)), this.sampleRate);
+    }
+  }
+
+  process(mix: number): number {
+    return this.filter.process(mix);
+  }
+
+  reset(): void {
+    this.filter.reset();
+  }
+}
+
+/** Sums the voices for one sample; `mul` is the pitch ratio. */
+function mixVoices(voices: readonly Voice[], mul: number, invRate: number, random: Random): number {
+  let mix = 0;
+  for (const v of voices) mix += v.level * oscillate(v, Math.min(v.freq * mul * invRate, MAX_DT), random);
+  return mix;
+}
+
+/** Everything `fillSamples` reads, worked out once per rendered sample. */
+interface RenderPlan {
+  voices: readonly Voice[];
+  gain: number;
+  ampEnv: EnvelopeCurve;
+  glide: PitchGlide;
+  stage: FilterStage | undefined;
+  sampleRate: number;
+  random: Random;
+}
+
+/** Fills `data` with the mixed, filtered and enveloped voices; returns the largest absolute sample. */
+function fillSamples(data: Float32Array, plan: RenderPlan): number {
+  const { voices, gain, ampEnv, glide, stage, sampleRate, random } = plan;
   const invRate = 1 / sampleRate;
   let peak = 0;
-  for (let i = 0; i < length; i++) {
-    if (spec && filter && filterEnv && i % FILTER_BLOCK === 0) {
-      filter.setCutoff(spec.cutoff * 2 ** (filterOctaves * filterEnv.at(i * invRate)), sampleRate);
-    }
-    const mul = pitch ? Math.exp(LN2_12 * pitchSemis) : 1;
-    if (pitch) pitchSemis *= pitchDecay;
-    let mix = 0;
-    for (const v of voices) mix += v.level * oscillate(v, Math.min(v.freq * mul * invRate, MAX_DT), random);
-    if (filter) mix = filter.process(mix);
+  for (let i = 0; i < data.length; i++) {
+    stage?.update(i, invRate);
+    let mix = mixVoices(voices, glide.next(), invRate, random);
+    if (stage) mix = stage.process(mix);
     let out = mix * ampEnv.at(i * invRate) * gain;
     if (!Number.isFinite(out)) {
       // A blown-up filter state would otherwise stay NaN for the rest of the sample.
-      filter?.reset();
+      stage?.reset();
       out = 0;
     }
     data[i] = out;
     const a = out < 0 ? -out : out;
     if (a > peak) peak = a;
   }
-  // Only over-limit samples are rescaled, so quiet instruments keep the level their recipe gives them.
-  if (peak > PEAK_LIMIT) {
-    const scale = PEAK_LIMIT / peak;
-    for (let i = 0; i < length; i++) data[i] = data[i]! * scale;
-  }
+  return peak;
+}
+
+/** Only over-limit samples are rescaled, so quiet instruments keep the level their recipe gives them. */
+function limitPeak(data: Float32Array, peak: number): void {
+  if (peak <= PEAK_LIMIT) return;
+  const scale = PEAK_LIMIT / peak;
+  for (let i = 0; i < data.length; i++) data[i] = data[i]! * scale;
+}
+
+function renderAt(instrument: Instrument, baseName: string, sampleRate: number, random: Random): RenderedSample {
+  const length = Math.round(instrument.length * sampleRate);
+  const baseNote = noteNumber(baseName);
+  const loop = loopRegion(instrument, length, sampleRate);
+  const looped = loop !== undefined;
+  const voices = createVoices(instrument, baseNote);
+  const stage = instrument.filter ? new FilterStage(instrument.filter, sampleRate, instrument.length, looped) : undefined;
+  const ampEnv = createEnvelope(instrument.amp, instrument.length, looped);
+  const data = new Float32Array(length);
+  const glide = new PitchGlide(instrument.pitch, sampleRate);
+  const peak = fillSamples(data, { voices, gain: outputGain(instrument, voices), ampEnv, glide, stage, sampleRate, random });
+  limitPeak(data, peak);
   const sample: RenderedSample = { data, sampleRate, baseNote };
   if (loop) {
-    crossfadeLoop(data, loopStart, loopEnd, sampleRate);
-    sample.loopStart = loopStart * invRate;
-    sample.loopEnd = loopEnd * invRate;
+    crossfadeLoop(data, loop.start, loop.end, sampleRate);
+    sample.loopStart = loop.start * (1 / sampleRate);
+    sample.loopEnd = loop.end * (1 / sampleRate);
   }
   return sample;
 }

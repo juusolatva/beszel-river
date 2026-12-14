@@ -18,6 +18,24 @@ export interface NoteEvent {
   glideTime?: number;
 }
 
+/** What one step needs to turn notes into events. */
+interface StepContext {
+  time: number;
+  stepDuration: number;
+  mod: Modulation;
+  targets: Targets;
+  emit: (event: NoteEvent) => void;
+}
+
+/** A part of the playing section with its phrase. */
+type ActiveVoice = [name: string, part: Part, phrase: Phrase];
+
+/** The phrase's notes that start on `step` (the phrase loops). */
+function notesAt(phrase: Phrase, step: number): SongNote[] {
+  const at = step % phrase.steps;
+  return phrase.notes.filter((note) => note.at === at && note.at < phrase.steps);
+}
+
 /** Most hits kept for the next step; older ones are dropped. */
 const MAX_QUEUED_HITS = 8;
 
@@ -42,7 +60,7 @@ export class Sequencer {
   private entryIndex = 0;
   private sectionName = "";
   /** Phrase per part of the playing section; empty while silent. */
-  private active: [string, Part, Phrase][] = [];
+  private active: ActiveVoice[] = [];
   private stepInSection = 0;
   private sectionSteps = 0;
   private hits: number[] = [];
@@ -82,19 +100,28 @@ export class Sequencer {
   /** Emits every step from the scheduled-through position up to, not including, `until`, once each. */
   scheduleUntil(until: number, mod: Modulation, targets: Targets, emit: (event: NoteEvent) => void): void {
     if (!this.started) throw new Error("Sequencer.start() must be called before scheduleUntil()");
-    for (const pan of mod.hits) {
-      this.hits.push(pan);
-      if (this.hits.length > MAX_QUEUED_HITS) this.hits.shift();
-    }
-    // Read on every call, so a tempo change applies from the next unscheduled step.
-    const stepDuration = 60 / (targets.tempo * this.song.stepsPerBeat);
-    if (!(stepDuration > 0 && Number.isFinite(stepDuration))) throw new Error(`bad tempo ${targets.tempo}`);
+    this.queueHits(mod.hits);
+    const stepDuration = this.stepDurationFor(targets);
     while (this.nextStepTime < until) {
       if (this.stepInSection >= this.sectionSteps) this.beginSection(mod);
-      this.playStep(this.nextStepTime, stepDuration, mod, targets, emit);
+      this.playStep({ time: this.nextStepTime, stepDuration, mod, targets, emit });
       this.stepInSection++;
       this.nextStepTime += stepDuration;
     }
+  }
+
+  private queueHits(pans: number[]): void {
+    for (const pan of pans) {
+      this.hits.push(pan);
+      if (this.hits.length > MAX_QUEUED_HITS) this.hits.shift();
+    }
+  }
+
+  /** Read on every call, so a tempo change applies from the next unscheduled step. */
+  private stepDurationFor(targets: Targets): number {
+    const stepDuration = 60 / (targets.tempo * this.song.stepsPerBeat);
+    if (!(stepDuration > 0 && Number.isFinite(stepDuration))) throw new Error(`bad tempo ${targets.tempo}`);
+    return stepDuration;
   }
 
   private beginSection(mod: Modulation): void {
@@ -142,39 +169,38 @@ export class Sequencer {
     return candidates[candidates.length - 1];
   }
 
-  private playStep(time: number, stepDuration: number, mod: Modulation, targets: Targets, emit: (event: NoteEvent) => void): void {
-    const step = this.stepInSection;
-    for (const [name, part, phrase] of this.active) {
-      if (part.trigger) continue;
-      const at = step % phrase.steps;
-      for (const note of phrase.notes) {
-        if (note.at === at && note.at < phrase.steps) this.playNote(time, stepDuration, name, part, note, undefined, mod, targets, emit);
-      }
-    }
+  private playStep(ctx: StepContext): void {
+    this.playScheduled(ctx);
     if (this.hits.length === 0) return;
     const hits = this.hits;
     this.hits = [];
-    for (const pan of hits) {
-      for (const [name, part, phrase] of this.active) {
-        if (part.trigger !== "pulseHit" || phrase.notes.length === 0) continue;
-        const cursor = this.triggerCursor.get(name) ?? 0;
-        this.triggerCursor.set(name, (cursor + 1) % phrase.notes.length);
-        this.playNote(time, stepDuration, name, part, phrase.notes[cursor % phrase.notes.length]!, pan, mod, targets, emit);
-      }
+    for (const pan of hits) this.playHit(ctx, pan);
+  }
+
+  /** The notes of every free-running part that fall on this step. */
+  private playScheduled(ctx: StepContext): void {
+    const step = this.stepInSection;
+    for (const voice of this.active) {
+      const [, part, phrase] = voice;
+      if (part.trigger) continue;
+      for (const note of notesAt(phrase, step)) this.playNote(ctx, voice, note, undefined);
     }
   }
 
-  private playNote(
-    time: number,
-    stepDuration: number,
-    name: string,
-    part: Part,
-    note: SongNote,
-    hitPan: number | undefined,
-    mod: Modulation,
-    targets: Targets,
-    emit: (event: NoteEvent) => void,
-  ): void {
+  /** One hit advances the note cycle of every `pulseHit` part. */
+  private playHit(ctx: StepContext, pan: number): void {
+    for (const voice of this.active) {
+      const [name, part, phrase] = voice;
+      if (part.trigger !== "pulseHit" || phrase.notes.length === 0) continue;
+      const cursor = this.triggerCursor.get(name) ?? 0;
+      this.triggerCursor.set(name, (cursor + 1) % phrase.notes.length);
+      this.playNote(ctx, voice, phrase.notes[cursor % phrase.notes.length]!, pan);
+    }
+  }
+
+  private playNote(ctx: StepContext, voice: ActiveVoice, note: SongNote, hitPan: number | undefined): void {
+    const [name, part] = voice;
+    const { time, stepDuration, mod, targets, emit } = ctx;
     if (!holds(note.when, mod.values)) return;
     const bound = targets.parts[name];
     const probability = (note.chance ?? 1) * (bound?.chance ?? 1);
