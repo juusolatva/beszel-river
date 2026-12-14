@@ -101,7 +101,7 @@ describe("createGpuBackend", () => {
     // The fake writes nothing back: every slot reads as dead and zero.
     const { gl, calls } = createFakeGl();
     expect(() => createGpuBackend(gl, 300, 42)).toThrow(/^GPU self-check failed: slot 0 identity 0,0,0,0, expected 1,2,1,3$/);
-    expect(callsTo(calls, "deleteProgram").length).toBe(callsTo(calls, "linkProgram").length);
+    expect(callsTo(calls, "deleteProgram")).toHaveLength(callsTo(calls, "linkProgram").length);
     expect(callsTo(calls, "deleteTransformFeedback")).toHaveLength(1);
   });
 

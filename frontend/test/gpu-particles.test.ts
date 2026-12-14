@@ -619,7 +619,7 @@ describe("GPU self-check steps", () => {
     const after = calls.slice(read);
     expect(callsTo(after, "bufferData")).toEqual([["ARRAY_BUFFER", 100 * 64, "DYNAMIC_COPY"], ["ARRAY_BUFFER", 100 * 64, "DYNAMIC_COPY"]]);
     const cleared = callsTo(after, "texSubImage2D").at(-1)![8] as Uint32Array;
-    expect(cleared.length).toBe(MAX_STREAMS * 4);
+    expect(cleared).toHaveLength(MAX_STREAMS * 4);
     expect(cleared.every((word) => word === 0)).toBe(true);
     expect(callsTo(calls.slice(start), "texImage2D")).toEqual([["TEXTURE_2D", 0, "RG32F", 2, 2, 0, "RG", "FLOAT", null]]);
     const { streams, field } = inputs();

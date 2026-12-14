@@ -129,7 +129,7 @@ describe("buildGpuSelfCheck", () => {
   it("lays commands out as GpuLifecycle does, with cumulative rank ranges", () => {
     const check = buildGpuSelfCheck(1000);
     const c = check.commands;
-    expect(c.length).toBe(MAX_STREAMS * 4);
+    expect(c).toHaveLength(MAX_STREAMS * 4);
     for (let slot = 0; slot < MAX_STREAMS; slot++) {
       expect(c[slot * 4 + 3]).toBeGreaterThanOrEqual(c[slot * 4 + 2]);
       if (slot > 0) expect(c[slot * 4 + 2]).toBe(c[slot * 4 - 1]);
