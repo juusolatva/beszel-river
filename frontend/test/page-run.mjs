@@ -9,6 +9,8 @@
 // --browser chrome       headed Google Chrome in kiosk mode (full screen), driven over CDP
 // --browser firefox      headed Firefox in kiosk mode, driven over WebDriver BiDi, timer precision unreduced
 // --browser swiftshader  headless Chrome with SwiftShader WebGL; --size WxH sets the window (default 1280x800)
+// --browser android      Chrome on the Android phone adb sees (USB or wireless debugging; ANDROID_SERIAL picks one), in a new
+//                        tab of its running browser, not a fresh one; the phone reaches a localhost URL through `adb reverse`
 // --hz N                 display refresh rate for counting missed periods (default 60)
 // --memory-max SIZE      run the browser in a systemd-run --user scope with this MemoryMax (e.g. 3G)
 import { spawn } from "node:child_process";
@@ -39,6 +41,8 @@ const HOOK_CHECK_MS = 5000;
 const STALL_MS = 10000;
 /** Longest wait for one protocol reply; a browser that stops answering fails the run instead of hanging it, ms. */
 const REQUEST_TIMEOUT_MS = 60000;
+/** Longest wait for one adb command; a wedged adb server or device connection fails the run instead of hanging it, ms. */
+const ADB_TIMEOUT_MS = 30000;
 /** Longest wait for a launched browser to report its debugging port, ms. */
 const LAUNCH_TIMEOUT_MS = 30000;
 const round = (value) => (value === null ? null : Math.round(value * 1000) / 1000);
@@ -124,12 +128,13 @@ if (options.summarize) {
 const { browser, url, out } = options;
 const seconds = Number(options.seconds);
 const hz = Number(options.hz);
-const USAGE = "Usage: node page-run.mjs --browser chrome|firefox|swiftshader --url <page> --out <new file.json> [--seconds 600] [--size WxH] [--hz 60] [--memory-max 3G]";
+const USAGE = "Usage: node page-run.mjs --browser chrome|firefox|swiftshader|android --url <page> --out <new file.json> [--seconds 600] [--size WxH] [--hz 60] [--memory-max 3G]";
 const CHECKS = [
-  [() => !["chrome", "firefox", "swiftshader"].includes(browser) || !url || !out, USAGE],
+  [() => !["chrome", "firefox", "swiftshader", "android"].includes(browser) || !url || !out, USAGE],
   [() => !(seconds * 1000 > HOOK_CHECK_MS), `--seconds must be a number above ${HOOK_CHECK_MS / 1000}`],
   [() => !(hz > 0 && Number.isFinite(hz)), "--hz must be a positive number"],
   [() => !/^\d+x\d+$/.test(options.size), "--size must be WxH, such as 1280x800"],
+  [() => browser === "android" && options["memory-max"], "--memory-max limits a browser on this machine, not Chrome on a phone"],
   [() => existsSync(out), `${out} exists; choose a new file rather than replace an earlier run`],
 ];
 const problem = CHECKS.find(([failed]) => failed());
@@ -329,6 +334,23 @@ function pageTarget(port) {
   });
 }
 
+/**
+ * Installs the hook in a CDP page, loads the river page, waits out the run and returns what the hook
+ * recorded. Closing the page or browser is the caller's job.
+ */
+async function runCdpPage(ws) {
+  const call = client(ws);
+  await call("Page.enable");
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: `(${installPageRunHook})();` });
+  // A page that cannot load does not reject the command; it reports errorText.
+  const { errorText } = await call("Page.navigate", { url });
+  if (errorText) throw new Error(`cannot load ${url}: ${errorText}`);
+  const evaluate = async (expression) => value(await call("Runtime.evaluate", { expression, returnByValue: true }));
+  const stoppedAtS = await waitRun(evaluate);
+  const collected = JSON.parse(await evaluate(COLLECT));
+  return { call, raw: { ...collected, stoppedAtS } };
+}
+
 async function runChrome(profile, headless) {
   const args = [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"];
   const mode = headless ? ["--headless=new", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist", `--window-size=${options.size.replace("x", ",")}`] : ["--kiosk"];
@@ -336,20 +358,123 @@ async function runChrome(profile, headless) {
   let ws;
   try {
     ws = await connect(await pageTarget(await listeningPort(child, /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)));
-    const call = client(ws);
-    await call("Page.enable");
-    await call("Page.addScriptToEvaluateOnNewDocument", { source: `(${installPageRunHook})();` });
-    // A page that cannot load does not reject the command; it reports errorText.
-    const { errorText } = await call("Page.navigate", { url });
-    if (errorText) throw new Error(`cannot load ${url}: ${errorText}`);
-    const evaluate = async (expression) => value(await call("Runtime.evaluate", { expression, returnByValue: true }));
-    const stoppedAtS = await waitRun(evaluate);
-    const collected = JSON.parse(await evaluate(COLLECT));
+    const { call, raw } = await runCdpPage(ws);
     await call("Browser.close").catch(() => {});
-    return { ...collected, stoppedAtS };
+    return raw;
   } finally {
     ws?.close();
     child.kill();
+  }
+}
+
+/** Runs adb and returns its trimmed standard output, or fails with its error message or after ADB_TIMEOUT_MS. */
+function adb(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("adb", args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`adb ${args.join(" ")}: no reply in ${ADB_TIMEOUT_MS / 1000} s`));
+    }, ADB_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(new Error(`cannot run adb: ${error.message}`));
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`adb ${args.join(" ")}: ${stderr.trim() || `exit status ${code}`}`));
+    });
+  });
+}
+
+/**
+ * Makes the phone's localhost:`port` reach the same port here, keeping a forwarding that already does. Fails
+ * rather than replace one that leads elsewhere. Returns the cleanup, which removes only a forwarding it added.
+ */
+async function reversePort(port) {
+  const spec = `tcp:${port}`;
+  // `adb reverse --list` prints "<transport> <phone side> <this side>" per forwarding.
+  const existing = (await adb(["reverse", "--list"])).split("\n").map((line) => line.trim().split(/\s+/)).find((fields) => fields[1] === spec);
+  if (existing) {
+    if (existing[2] !== spec) throw new Error(`the phone's ${spec} already forwards to ${existing[2]} here; remove it (adb reverse --remove ${spec}) or serve the page on another port`);
+    return async () => {};
+  }
+  await adb(["reverse", spec, spec]);
+  return () => adb(["reverse", "--remove", spec]).catch((error) => console.error(`could not remove the phone's forwarding: ${error.message}`));
+}
+
+/** The local port of a new forwarding to the phone's Chrome DevTools socket; tcp:0 lets adb pick a free one. */
+async function forwardDevtools() {
+  const reply = await adb(["forward", "tcp:0", "localabstract:chrome_devtools_remote"]);
+  // adb prints the port it picked on a line of its own; anything else means the forwarding cannot be used.
+  const port = Number(/^(\d+)$/m.exec(reply)?.[1]);
+  if (!(port > 0)) throw new Error(`adb forward reported no port: ${JSON.stringify(reply)}`);
+  return port;
+}
+
+/**
+ * Runs the page in a new tab of the phone's running Chrome. Not a fresh browser: its profile and other tabs
+ * stay, so it refuses to start while a page of the same origin is open there (another run, or a leftover).
+ * Chrome must be open on an unlocked screen, and the screen must stay on for the whole run. The tab and the
+ * forwardings are removed afterwards, also when the run fails or is stopped with Ctrl-C or SIGTERM.
+ */
+async function runAndroid() {
+  const page = new URL(url);
+  let unreverse = async () => {};
+  let local;
+  let browserWs;
+  let browserCall;
+  let ws;
+  let targetId;
+  // closeTarget's success flag is deprecated, and Android Chrome closes a tab after answering, so a closed tab
+  // is one the browser stops listing within a few seconds.
+  const tabListed = async () => {
+    const { targetInfos } = await browserCall("Target.getTargets").catch(() => ({ targetInfos: [] }));
+    return targetInfos.some((info) => info.targetId === targetId);
+  };
+  const closeTab = async () => {
+    for (let attempt = 0; targetId && browserCall && attempt < 2; attempt++) {
+      await browserCall("Target.closeTarget", { targetId }).catch(() => {});
+      for (let check = 0; check < 15 && (await tabListed()); check++) await sleep(200);
+      if (!(await tabListed())) targetId = null;
+    }
+    if (targetId) console.error(`could not close the run's tab on the phone (${page.origin}); close it by hand`);
+  };
+  let cleaning;
+  const cleanup = () =>
+    (cleaning ??= (async () => {
+      ws?.close();
+      await closeTab();
+      browserWs?.close();
+      if (local) await adb(["forward", "--remove", `tcp:${local}`]).catch((error) => console.error(`could not remove the DevTools forwarding: ${error.message}`));
+      await unreverse();
+    })());
+  const onSignal = (signal) => cleanup().finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  try {
+    // The phone's own localhost is the phone; reverse forwarding sends it to the Vite server here.
+    if (["localhost", "127.0.0.1"].includes(page.hostname)) unreverse = await reversePort(page.port || (page.protocol === "https:" ? "443" : "80"));
+    local = await forwardDevtools();
+    browserWs = await retry(() => connect(`ws://127.0.0.1:${local}/devtools/browser`), 10);
+    browserCall = client(browserWs);
+    const { targetInfos } = await browserCall("Target.getTargets");
+    const open = targetInfos.filter((info) => info.type === "page" && URL.canParse(info.url) && new URL(info.url).origin === page.origin);
+    if (open.length) throw new Error(`${open.length} tab(s) of ${page.origin} already open in Chrome on the phone; close them first`);
+    // Android Chrome answers /json/new with "Could not create new page"; the browser target can open a tab.
+    ({ targetId } = await browserCall("Target.createTarget", { url: "about:blank" }));
+    await browserCall("Target.activateTarget", { targetId }).catch(() => {});
+    ws = await connect(`ws://127.0.0.1:${local}/devtools/page/${targetId}`);
+    return (await runCdpPage(ws)).raw;
+  } finally {
+    // Handlers stay until cleanup ends, so a signal during it waits for the same cleanup instead of cutting it short.
+    await cleanup();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }
 
@@ -364,15 +489,19 @@ async function retry(attempt, tries = 60) {
   }
 }
 
-const profile = mkdtempSync(join(tmpdir(), `page-run-${browser}-`));
 const startedAt = new Date().toISOString();
 let raw;
-try {
-  raw = browser === "firefox" ? await runFirefox(profile) : await runChrome(profile, browser === "swiftshader");
-} finally {
-  // Let the browser exit before its profile goes.
-  await sleep(2000);
-  rmSync(profile, { recursive: true, force: true });
+if (browser === "android") {
+  raw = await runAndroid();
+} else {
+  const profile = mkdtempSync(join(tmpdir(), `page-run-${browser}-`));
+  try {
+    raw = browser === "firefox" ? await runFirefox(profile) : await runChrome(profile, browser === "swiftshader");
+  } finally {
+    // Let the browser exit before its profile goes.
+    await sleep(2000);
+    rmSync(profile, { recursive: true, force: true });
+  }
 }
 const run = { meta: { browser, url, seconds, size: browser === "swiftshader" ? options.size : null, hz, startedAt }, raw };
 // "wx": never replace an earlier run, even one written since the check at startup.
