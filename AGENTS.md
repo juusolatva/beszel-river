@@ -124,7 +124,7 @@ These refactorings must not change behaviour:
 ## Ambient sound
 
 - Optional sound is designed in `docs/PLAN.md`, "Ambient sound (planned)" (milestone M9): an engine whose instruments are samples synthesized from basic waveforms and pitched by playback rate, as in old trackers, driven by the river's eased state. The maintainer writes the composition and arrangement in the song format; agents build and maintain the engine and framework, and change a song only when asked.
-- Keep sound off until the visitor turns it on, with a visible, accessible volume slider and mute. Load no audio code before that. Read only the page's eased stream state, never frames.
+- Keep sound off until the visitor turns it on, with a visible, accessible volume slider and mute. Before that, create no audio context and load no engine or song code; the main chunk holds only the control. Read only the page's eased stream state, never frames.
 - Lower-end devices are an intended audience: no per-frame audio work, no `AudioWorklet` or convolution, and measure CPU with sound on against off on the X280 when the engine's cost changes.
 
 ## Git

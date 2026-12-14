@@ -345,7 +345,7 @@ Optional sound that the river's own state steers, with instruments made the way 
 
 ### Principles
 
-- **Off until asked.** The page loads silent, and nothing audio-related is downloaded or created until the visitor turns sound on. There is no autoplay and no remembered "on" state: every visit starts silent. The silent page must stay fully usable.
+- **Off until asked.** The page loads silent. Until the visitor turns sound on, no audio context exists and no engine, song or synthesis code is downloaded; the main chunk holds only the button and its click handler. There is no autoplay and no remembered "on" state: every visit starts silent. The silent page must stay fully usable.
 - **No new data.** The sound reads only the page's eased stream state (`StreamSlot`, `StreamSet.offline`), never frames or anything from the bridge. It can reveal nothing the river does not already show, so the invariants need no change. Per-stream sound (panning at a band's centre, a voice per band) shows the number of bands, as the page already does.
 - **Cheap on low-end devices.** Synthesis runs once when sound is turned on. While playing, the audio thread mixes native nodes (`AudioBufferSourceNode`, `GainNode`, `StereoPannerNode`, `BiquadFilterNode`, `DelayNode`), and the main thread runs one scheduler tick about every 100 ms, outside the animation frame. No `AudioWorklet`, no `ConvolverNode`, no per-frame work.
 - **Repeatable.** Every random choice comes from a seeded generator (`?seed` makes a run repeatable, given the same stream state), so tests can assert exact event lists.
@@ -357,11 +357,13 @@ Optional sound that the river's own state steers, with instruments made the way 
 - The volume, not the on state, is kept in `localStorage` (`river.volume`).
 - `?nosound` hides the control entirely, for kiosks and embeds.
 - A hidden tab ramps down and suspends the context, as the `EventSource` closes then; showing it resumes. If the browser refuses to resume without a new gesture, the button shows sound as off, and the next press starts it again.
-- Without WebGL2 the page shows its note and no control: the sound follows the river's state.
+- Without WebGL2 the page shows its note, no control and no sound: the sound needs the river's state to follow.
 
 ### Loading
 
-- `main.ts` imports only the control module (target: under 1 kB gzipped in the main chunk). Pressing the button creates the `AudioContext` inside the click handler, so the autoplay policy allows it, with `latencyHint: "playback"` (larger buffers, less power). It then loads the engine and song with a dynamic `import()`. That chunk is same-origin, so the Content-Security-Policy is unchanged, and `base: "./"` keeps its URL relative.
+- `main.ts` imports only the control module: the button, the slider and the click handler, with no engine code (target: under 1 kB gzipped in the main chunk). Pressing the button creates the `AudioContext` inside the click handler, so the autoplay policy allows it, with `latencyHint: "playback"` (larger buffers, less power). It then loads the engine and song with a dynamic `import()`. That chunk is same-origin, so the Content-Security-Policy is unchanged, and `base: "./"` keeps its URL relative.
+- Start-up is single-flight: one start at a time. After each asynchronous step (the import, synthesis), the control checks whether the visitor still wants sound. If the visitor pressed the button again in the meantime, it closes the context and drops the engine, so sound never starts after being turned off.
+- If the import fails, the control closes the context, shows sound as off with the label "Sound unavailable, reload the page", and logs a console warning; the next press tries again. A page left open across a deployment asks for a chunk name the new build no longer serves, and the container keeps only the current build.
 - Instrument samples are rendered then, in plain TypeScript at the context's sample rate (pure functions on `Float32Array`s, testable in Node), into `AudioBuffer`s. The target is under 50 ms on the X280 for the whole song's instruments. Sound starts after the first scheduler tick; the button shows a pending state until then.
 
 ### Engine
@@ -371,18 +373,20 @@ Optional sound that the river's own state steers, with instruments made the way 
   - Pitch envelope, for plucks and drums.
   - A state-variable filter (low-, band- or high-pass) with resonance and its own cutoff envelope.
   - An amplitude envelope: attack, decay, sustain level, then release over the sample's tail.
-  - Length, and optionally a loop region, crossfaded at render time so it loops without a click. Looped samples sustain until a note-off or the next note in their channel.
+  - Length, and optionally a loop region, crossfaded at render time so it loops without a click. A looped sample sustains for its note's length, then releases.
   - A sample is rendered at one base note. Notes are played by `playbackRate = 2^((note − base) / 12)`, as in trackers, so pitch and length change together. An instrument may set a second base note, rendered too, for notes far from the first; that limits aliasing and duration change to about an octave either way.
-- **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its part's bus. There are at most 32 voices; past that, the oldest one fades out over 10 ms. Nodes are created per note, a few per second, not per frame.
+- **Voices:** every note is one `AudioBufferSourceNode` → `GainNode` (velocity, click-free fades) → `StereoPannerNode`, routed to its part's bus. Every source gets a `stop()` time when it is scheduled: the end of its sample, or for a looped one its note's end plus the release. There are at most 32 voices; past that, the oldest one fades out over 10 ms and its source is stopped when the fade ends, so it leaves the voice set and the audio graph. Nodes are created per note, a few per second, not per frame.
 - **Parts:** each has a bus with a gain and a low-pass `BiquadFilterNode`, and a send to the shared delay.
 - **Master:**
-  - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in steps) as the space.
+  - A low-pass filter and a feedback delay (`DelayNode` with a filtered feedback loop, time in steps) as the space. Its feedback is clamped to 0.85, whatever a song or binding asks for, so echoes always die away.
   - A `DynamicsCompressorNode` as a safety limiter.
   - The volume gain, then the destination.
 - **Scheduler:**
-  - A `setTimeout` loop about every 100 ms schedules every note that starts within the next 0.5 s on the context clock. The margin outlasts the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music. The modulation values are read once per tick.
-  - Tempo changes apply from the next step, by accumulating step times, so they do not jump.
-  - Notes already scheduled keep their parameters. Channel and master parameters glide with `setTargetAtTime`, over about one step, so data changes never click.
+  - The sequencer has no timer of its own. It keeps the position it has scheduled through, the next unscheduled step and that step's time on the context clock. `scheduleUntil(time)` schedules each step from there up to `time` once, then moves the position on.
+  - Live, a `setTimeout` loop about every 100 ms reads the modulation values and calls `scheduleUntil(currentTime + 0.3)`. The 0.3 s horizon outlasts a 100 ms tick plus the main-thread hitches seen on the X280 (120–200 ms), so a busy frame does not stall the music.
+  - The offline check calls `scheduleUntil` itself, ahead of rendering (below).
+  - Latency: part and master parameters (gain, filter, delay) follow modulation at once, gliding with `setTargetAtTime` over about one step so changes never click. Note choices (conditions, chance, `pulseHit`) take effect from the first unscheduled step, at most 0.3 s ahead, on top of the context's output latency.
+  - Tempo changes also apply from the first unscheduled step, by accumulating step times, so they do not jump. Notes already scheduled keep their times and parameters.
 
 ### Song format
 
@@ -403,7 +407,7 @@ A song is plain typed data in a TypeScript module (`frontend/src/audio/songs/*.t
 
 ### Modulation
 
-Sources are computed once per scheduler tick from the stream slots. Totals and means are weighted by each slot's `presence × vitality`, so draining and down hosts fade out of the sound as they fade out of the river.
+Sources are computed once per scheduler tick from the stream slots. Totals and means are weighted by each slot's `presence × vitality`, so draining and down hosts fade out of the sound as they fade out of the river. When the total weight is below 0.001 (no live streams), the means keep their last values (0, and 0.5 for `heat`, before any stream) and `life` is 0, so a song fades out with `life` and never sees NaN.
 
 | Source | From | Range |
 |---|---|---|
@@ -411,7 +415,7 @@ Sources are computed once per scheduler tick from the stream slots. Totals and m
 | `pulse` | maximum eased pulse | 0..1 |
 | `life` | weighted sum of presence × vitality, saturating at 3 streams | 0..1 |
 | `offline` | `StreamSet.offline`, eased like vitality | 0..1 |
-| `lane0`–`lane5` | weighted mean filament activity, 0 without filaments | 0..1 |
+| `lane0`–`lane5` | weighted mean of each lane's eased activity × `filamentMix`, so lanes fade out with the filaments | 0..1 |
 | `pulseHit` | event: a stream's pulse crosses 0.5 upwards, once per rise | its stream |
 
 A song binds sources to targets with an output range and a curve (`linear`, `exp`, `smooth`):
@@ -419,10 +423,10 @@ A song binds sources to targets with an output range and a curve (`linear`, `exp
 - Targets:
   - tempo, within the song's limits;
   - per-part gain, filter cutoff, delay send and note chance;
-  - master filter cutoff and delay feedback;
+  - master filter cutoff and delay feedback (clamped, above);
   - transposition in scale degrees.
 - Conditions name a source, a comparison and a threshold (`{ source: "flow", above: 0.6 }`); a note or an arrangement entry whose condition is false does not play.
-- A part can be triggered by an event: `pulseHit` plays the part's next note in its phrase, quantized to the next step and panned to that stream's band.
+- A part can be triggered by an event: `pulseHit` plays the part's next note in its phrase, at the first unscheduled step and panned to that stream's band.
 - `stream` notes are dealt round-robin among live streams in proportion to their spawn weight, so a busier band gets more of them, panned to it.
 
 ### Code layout
@@ -449,7 +453,7 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
   - Engine against a fake `AudioContext` (like `fake-gl.ts`): scheduling ahead, the voice cap, glides, suspend when hidden or muted.
   - Control against stubbed DOM: ARIA state, volume curve, `?nosound`.
   - The coverage thresholds apply to `src/audio/` as to the rest.
-- **Real-audio check** in `browser-checks.mjs`: the engine renders 20 s of the placeholder song into an `OfflineAudioContext` with fixed modulation. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its step; and that muting leaves silence.
+- **Real-audio check** in `browser-checks.mjs`: the engine builds its graph on an `OfflineAudioContext`, schedules 20 s of the placeholder song with `scheduleUntil(20)` and fixed modulation before rendering, then renders. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its step; and that muting leaves silence.
 - **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log).
 - **Device check:**
   - Sound on versus off on the X280 on battery, in Firefox and Chrome. Measure browser CPU (`pidstat` over 5 min per run) and watch the `?debug` particle limit, which must not drop more with sound on.
