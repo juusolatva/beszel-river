@@ -37,6 +37,9 @@ describe("readConfig", () => {
     expect(scale("?scale=0.1")).toBe(0.25);
     expect(scale("?scale=2")).toBe(1);
     expect(scale("?scale=abc")).toBe(1);
+    expect(scale("?scale=0.5x")).toBe(1);
+    expect(scale("?scale=%20")).toBe(1);
+    expect(scale("?scale=.5")).toBe(0.5);
     expect(scale("?scale")).toBe(1);
   });
 

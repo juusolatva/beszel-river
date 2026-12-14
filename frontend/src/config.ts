@@ -124,7 +124,9 @@ export function readConfig(search: string, matches: (mediaQuery: string) => bool
     const value = Number.parseInt(params.get(name) ?? "", 10);
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
-  const scale = Number.parseFloat(params.get("scale") ?? "");
+  // The whole value must be a number: `?scale=0.5x` falls back rather than drawing at half resolution.
+  const scaleParam = params.get("scale")?.trim();
+  const scale = scaleParam ? Number(scaleParam) : Number.NaN;
 
   const reducedMotion = matches("(prefers-reduced-motion: reduce)");
   const budget = matches("(pointer: coarse)") ? 8000 : MAX_PARTICLES;
