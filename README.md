@@ -54,6 +54,18 @@ npm run build          # build bridge (bridge/dist) and frontend (frontend/dist)
 
 ### Browser checks
 
+`frontend/test/browser-checks.mjs` runs the real-shader correctness checks below in headless Chrome, each in a fresh tab, against a Vite dev server it starts itself, and exits non-zero if one fails; CI runs it in its `browser` job. It needs Node 24 and Google Chrome:
+
+```sh
+node frontend/test/browser-checks.mjs                     # every check, SwiftShader
+node frontend/test/browser-checks.mjs --only self-check   # one check (repeatable)
+node frontend/test/browser-checks.mjs --gpu               # this machine's GPU (ANGLE on OpenGL) instead
+```
+
+It runs `renderer`, `gpu-draw`, `motion`, `allocation`, `live-count`, `lifecycle`, `replay-lifecycle` and `self-check`. `lifecycle` passes when every five-second window's total live count is within `max(5 particles, 5 %)` of the CPU reference (the occupancy gate decided on 2026-11-16); its per-stream `parityPassed` is reported, not required (see below). On SwiftShader `live-count` allows 30 frames for a readback to arrive instead of the 8 measured on hardware. The runner prints each result without its per-window detail, and with `--out FILE` saves them all. Each check has a time limit sized for SwiftShader; `--timeout-scale 2` doubles them, as CI does. SwiftShader checks correctness, not performance, and keeps every core busy: run it on another machine than the one whose metrics you are measuring, and not during timed runs.
+
+`self-check` covers the GPU path's startup check (`src/sim/gpu-self-check.ts`): it must pass at the page's pool sizes and leave both state buffers zeroed, a simulation that ran it must end byte-identical to one that did not after the same steps, and a free scan that stops after its first row must fail it. It returns the check's time per pool size.
+
 Each console snippet below is a separate check for one piece of work; run only the one you need, with `npm run dev:frontend` running. Results appear in the console (or download), not on the page: only `runGpuBenchmark` draws the river there. `captureGpuRiverComparison` also renders full rivers, offscreen, and takes minutes in software WebGL. The GPU prototype's acceptance check is the [GPU occupancy gate](#gpu-occupancy-gate); the others are its earlier correctness checks and investigations, the renderer's regression checks and the performance benchmarks.
 
 For real-shader regression checks, start Vite, open the demo page, and run this in its browser console:
@@ -100,7 +112,7 @@ const lifecycle = await runGpuLifecycleBrowserChecks();
 console.log(lifecycle.parityPassed, lifecycle.failedWindows, lifecycle.transitions);
 ```
 
-Allocation checks verify exact integer prefixes, birth limits, seed repeatability, strict expiry and fresh same-ID claims after release. The live-count check steps once per task, as the page does, because WebGL updates a fence only between tasks, and requires every asynchronous `liveCount` to equal the exact count before the step that asked for it. A second pass without the full-state reads, which wait for the GPU, steps once per animation frame and requires each readback within 8 frames. The lifecycle check compares plain/filament occupancy and records rotation curves; `parityPassed: false` is a failed acceptance gate even when ownership assertions pass. Task 3 failed that fixed per-stream bound; the [revised occupancy gate](#gpu-occupancy-gate) replaced it and passed, which unblocked [drawing](#gpu-drawing). See the [recorded result](docs/superpowers/plans/2026-11-13-gpu-prototype.md#task-3-result--2026-11-13).
+Allocation checks verify exact integer prefixes, birth limits, seed repeatability, strict expiry and fresh same-ID claims after release. The live-count check steps once per task, as the page does, because WebGL updates a fence only between tasks, and requires every asynchronous `liveCount` to equal the exact count before the step that asked for it. A second pass without the full-state reads, which wait for the GPU, steps once per animation frame and requires each readback within 8 frames. The lifecycle check compares plain/filament occupancy and records rotation curves; `parityPassed` applies the fixed per-stream bound that Task 3 failed, so it is `false` on current code (on SwiftShader and the UHD 620 alike, 2026-12-14); the runner gates the total windows instead. Task 3 failed that fixed per-stream bound; the [revised occupancy gate](#gpu-occupancy-gate) replaced it and passed, which unblocked [drawing](#gpu-drawing). See the [recorded result](docs/superpowers/plans/2026-11-13-gpu-prototype.md#task-3-result--2026-11-13).
 
 To reproduce the separate occupancy investigation, run this on the same test page:
 

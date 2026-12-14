@@ -14,7 +14,7 @@ const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
  * the exact live count before the step that asked for it, and it must be 0 while the horizon is empty.
  * A second pass checks how soon readbacks arrive.
  */
-export async function runGpuLiveCountBrowserChecks(): Promise<{ steps: number; arrivals: number; maxLag: number; delivery: { arrivals: number; medianLag: number; maxLag: number } }> {
+export async function runGpuLiveCountBrowserChecks(options: { maxDeliveryFrames?: number } = {}): Promise<{ steps: number; arrivals: number; maxLag: number; delivery: { arrivals: number; medianLag: number; maxLag: number } }> {
   const gl = document.createElement("canvas").getContext("webgl2")!;
   assert(!!gl, "WebGL2 required");
   const capacity = 1000;
@@ -69,17 +69,20 @@ export async function runGpuLiveCountBrowserChecks(): Promise<{ steps: number; a
     gpu.dispose();
     gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
-  return { steps, arrivals, maxLag, delivery: await deliveryPass() };
+  return { steps, arrivals, maxLag, delivery: await deliveryPass(options.maxDeliveryFrames ?? MAX_DELIVERY_STEPS) };
 }
 
-/** Most frames a readback may take to arrive with nothing else waiting for the GPU (measured 3–6). */
+/**
+ * Most frames a readback may take to arrive with nothing else waiting for the GPU (measured 3–6 on the
+ * UHD 620). A timing bound for hardware: software rendering can take longer (`maxDeliveryFrames`).
+ */
 const MAX_DELIVERY_STEPS = 8;
 
 /**
  * Delivery without the value pass's full-state reads, which wait for the GPU and so make every
  * readback ready by the next step. One step per animation frame, as on the page; values unchecked.
  */
-async function deliveryPass(): Promise<{ arrivals: number; medianLag: number; maxLag: number }> {
+async function deliveryPass(maxDelivery: number): Promise<{ arrivals: number; medianLag: number; maxLag: number }> {
   const gl = document.createElement("canvas").getContext("webgl2")!;
   const gpu = new GpuParticles(gl, 1000, 42);
   const streams = new StreamSet(1, gpu.lifecycle.canRelease);
@@ -109,7 +112,7 @@ async function deliveryPass(): Promise<{ arrivals: number; medianLag: number; ma
   }
   lags.sort((a, b) => a - b);
   const maxLag = lags.at(-1) ?? Infinity;
-  assert(lags.length >= 300 / (GPU_COUNT_EVERY + MAX_DELIVERY_STEPS), `Only ${lags.length} readbacks arrived in 300 frames`);
-  assert(maxLag <= MAX_DELIVERY_STEPS, `A readback took ${maxLag} frames to arrive`);
+  assert(lags.length >= 300 / (GPU_COUNT_EVERY + maxDelivery), `Only ${lags.length} readbacks arrived in 300 frames`);
+  assert(maxLag <= maxDelivery, `A readback took ${maxLag} frames to arrive, more than ${maxDelivery}`);
   return { arrivals: lags.length, medianLag: lags[Math.floor(lags.length / 2)], maxLag };
 }
