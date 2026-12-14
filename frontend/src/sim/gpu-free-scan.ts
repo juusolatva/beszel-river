@@ -124,7 +124,11 @@ export class GpuFreeScan {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         this.current = 1 - this.current;
       }
-    } finally { this.clearBindings(); }
+    } finally {
+      // Dithering is WebGL's default, which the renderer's RGBA8 trail targets rely on and never set.
+      gl.enable(gl.DITHER);
+      this.clearBindings();
+    }
   }
 
   dispose(): void {

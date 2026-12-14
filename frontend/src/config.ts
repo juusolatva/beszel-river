@@ -105,10 +105,10 @@ export interface Config {
   /** PRNG seed. `?seed=N` overrides. */
   seed: number;
   /**
-   * Simulates and draws particles on the GPU (transform feedback), falling back to the CPU when setup
-   * fails. `?gpu` enables; experimental.
+   * Simulates particles on the CPU even where the GPU simulation would run. `?cpu` enables; `?gpu`, which
+   * opted in to the GPU before it became the default, is ignored.
    */
-  gpu: boolean;
+  cpu: boolean;
   /** Shows the debug panel. `?debug` enables. */
   debug: boolean;
 }
@@ -132,6 +132,6 @@ export function readConfig(search: string, matches: (mediaQuery: string) => bool
     demoIntervalMs: int("interval", 1000, 100, 600000),
     seed: int("seed", crypto.getRandomValues(new Uint32Array(1))[0] >>> 1, 0, 2 ** 31),
     debug: params.has("debug"),
-    gpu: params.has("gpu"),
+    cpu: params.has("cpu"),
   };
 }

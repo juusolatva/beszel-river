@@ -9,7 +9,7 @@ export interface Stats {
   limit: number;
   /** Simulation time per callback, ms: on the GPU path, the CPU time to submit the step. */
   simMs: number;
-  /** Where particles are simulated: "CPU" or "GPU". */
+  /** Where particles are simulated, "CPU" or "GPU", with the reason for the CPU or the self-check time. */
   backend: string;
 }
 

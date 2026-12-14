@@ -3,7 +3,7 @@
 // budget limit change with a summary (GPU production proposal, acceptance runs 3 and 4; README, "Page
 // runs"). Needs `npm run dev:frontend`; no dependencies beyond Node 24.
 //
-//   node frontend/test/page-run.mjs --browser chrome --url 'http://localhost:5173/?demo&seed=7&gpu' --seconds 600 --out run.json
+//   node frontend/test/page-run.mjs --browser chrome --url 'http://localhost:5173/?demo&seed=7' --seconds 600 --out run.json  # &cpu for the CPU path
 //   node frontend/test/page-run.mjs --summarize run.json
 //
 // --browser chrome       headed Google Chrome in kiosk mode (full screen), driven over CDP

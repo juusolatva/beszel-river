@@ -1,6 +1,7 @@
 import { LOOK } from "./config";
 import { GpuParticleDrawer } from "./render/gpu-particle-drawer";
 import { GpuParticles } from "./sim/gpu-particles";
+import { runGpuSelfCheck } from "./sim/gpu-self-check";
 
 /** Smallest positive step the GPU simulation accepts (`effectiveGpuStep`). */
 export const MIN_GPU_STEP = 1 / 256;
@@ -39,11 +40,31 @@ export interface GpuBackend {
   readonly drawer: GpuParticleDrawer;
   readonly clock: GpuStepClock;
   readonly live: GpuBudgetLive;
+  /** Wall-clock time the startup self-check took, ms, including the driver work it waited for. */
+  readonly checkMs: number;
 }
 
 /**
- * Sets up the GPU simulation with spawning on, and its drawer, compiling every shader now. WebGL2 can
- * exist while this fails (too-small limits, an incomplete integer target, a shader the driver rejects):
+ * Renderer names of software WebGL implementations: Chrome's SwiftShader, Mesa's llvmpipe, softpipe and
+ * lavapipe (Firefox reports "llvmpipe, or similar"), and Windows' WARP. `failIfMajorPerformanceCaveat`
+ * refuses none of them in Chrome 158 or Firefox 162, so the name decides.
+ */
+const SOFTWARE_RENDERER = /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render driver/i;
+
+/**
+ * The renderer's name when WebGL draws in software, where the GPU simulation is slower than the CPU one
+ * (acceptance run 4), or null for hardware and for a browser that hides the name.
+ */
+export function softwareRenderer(gl: WebGL2RenderingContext): string | null {
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const name: unknown = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  return typeof name === "string" && SOFTWARE_RENDERER.test(name) ? name : null;
+}
+
+/**
+ * Sets up the GPU simulation with spawning on, and its drawer, compiling every shader now, and runs the
+ * startup self-check (`gpu-self-check.ts`). WebGL2 can exist while this fails (too-small limits, an
+ * incomplete integer target, a shader the driver rejects, a driver that gets the integer work wrong):
  * then it releases whatever it made and throws, and the caller runs the CPU simulation instead.
  * `alwaysCount` reads the live count back throughout (`GpuBudgetLive`), for `?debug`.
  */
@@ -51,16 +72,20 @@ export function createGpuBackend(gl: WebGL2RenderingContext, capacity: number, s
   // The constructor releases its own resources when it throws.
   const particles = new GpuParticles(gl, capacity, seed);
   let drawer: GpuParticleDrawer | null = null;
+  let checkMs: number;
   try {
     drawer = new GpuParticleDrawer(gl, particles);
     drawer.prepare();
+    const start = performance.now();
+    runGpuSelfCheck(particles);
+    checkMs = performance.now() - start;
   } catch (error) {
     drawer?.dispose();
     particles.dispose();
     throw error;
   }
   particles.spawningEnabled = true;
-  return { particles, drawer, clock: new GpuStepClock(), live: new GpuBudgetLive(particles, alwaysCount) };
+  return { particles, drawer, clock: new GpuStepClock(), live: new GpuBudgetLive(particles, alwaysCount), checkMs };
 }
 
 /**
@@ -97,5 +122,33 @@ export class GpuBudgetLive {
     this.atMostLimit = false;
     this.particles.countingLive = true;
     this.particles.forgetLiveCount();
+  }
+}
+
+/** The simulation the page runs: the GPU backend, or null for the CPU one, and a label saying why, for `?debug`. */
+export interface SimulationChoice {
+  readonly gpu: GpuBackend | null;
+  readonly label: string;
+}
+
+/**
+ * The GPU simulation where WebGL2 is hardware-accelerated, set up and self-checked. Otherwise null, so the
+ * page runs `ParticleSystem`: with `cpu` (`?cpu`), on a software renderer, where the GPU path is slower
+ * (acceptance run 4), and when setup or the self-check fails, with a console warning. `alwaysCount` is
+ * `createGpuBackend`'s.
+ */
+export function chooseSimulation(gl: WebGL2RenderingContext, options: { cpu: boolean; capacity: number; seed: number; alwaysCount: boolean }): SimulationChoice {
+  if (options.cpu) return { gpu: null, label: "CPU (?cpu)" };
+  const software = softwareRenderer(gl);
+  if (software) {
+    console.info(`Software WebGL (${software}), using the CPU simulation`);
+    return { gpu: null, label: "CPU (software WebGL)" };
+  }
+  try {
+    const gpu = createGpuBackend(gl, options.capacity, options.seed, options.alwaysCount);
+    return { gpu, label: `GPU (self-check ${gpu.checkMs.toFixed(1)} ms)` };
+  } catch (error) {
+    console.warn("GPU simulation unavailable, using the CPU:", error);
+    return { gpu: null, label: "CPU (GPU unavailable)" };
   }
 }

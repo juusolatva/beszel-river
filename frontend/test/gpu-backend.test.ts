@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LOOK } from "../src/config";
-import { createGpuBackend, GpuBudgetLive, GpuStepClock, MIN_GPU_STEP } from "../src/gpu-backend";
+import { chooseSimulation, createGpuBackend, GpuBudgetLive, GpuStepClock, MIN_GPU_STEP, softwareRenderer } from "../src/gpu-backend";
 import { effectiveGpuStep } from "../src/sim/gpu-lifecycle";
-import { callsTo, createFakeGl } from "./fake-gl";
+import { callsTo, createFakeGl, type FakeGlOptions } from "./fake-gl";
+import { selfCheckReadback } from "./fixtures/gpu-self-check";
+
+/** A fake context whose driver passes the self-check, with `overrides` on top. */
+function healthyGl(overrides: FakeGlOptions["overrides"] = {}) {
+  return createFakeGl({ overrides: { getBufferSubData: selfCheckReadback(), ...overrides } });
+}
 
 describe("GpuStepClock", () => {
   it("passes ordinary intervals through as Float32 steps", () => {
@@ -60,7 +66,7 @@ describe("GpuStepClock", () => {
 
 describe("createGpuBackend", () => {
   it("prepares the drawer and turns spawning on", () => {
-    const { gl, calls } = createFakeGl();
+    const { gl, calls } = healthyGl();
     const { particles, drawer, clock, live } = createGpuBackend(gl, 12, 42);
     expect(clock.take(1 / 60)).toBe(Math.fround(1 / 60));
     // No readbacks in steady state; the limit is the pool size, so live <= limit holds.
@@ -76,6 +82,27 @@ describe("createGpuBackend", () => {
     calls.length = 0;
     drawer.prepare();
     expect(callsTo(calls, "linkProgram")).toEqual([]);
+  });
+
+  it("runs the self-check after every program is linked and before spawning, and times it", () => {
+    const { gl, calls } = healthyGl();
+    const now = vi.spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValueOnce(112.5);
+    const { particles, checkMs } = createGpuBackend(gl, 300, 42);
+    now.mockRestore();
+    expect(checkMs).toBe(12.5);
+    const read = calls.findIndex(([method]) => method === "getBufferSubData");
+    expect(read).toBeGreaterThan(calls.findLastIndex(([method]) => method === "linkProgram"));
+    expect((calls[read][3] as Uint8Array).byteLength).toBe(300 * 64);
+    expect(callsTo(calls, "getBufferSubData")).toHaveLength(1);
+    expect(particles.spawningEnabled).toBe(true);
+  });
+
+  it("releases everything and throws when the driver fails the self-check", () => {
+    // The fake writes nothing back: every slot reads as dead and zero.
+    const { gl, calls } = createFakeGl();
+    expect(() => createGpuBackend(gl, 300, 42)).toThrow(/^GPU self-check failed: slot 0 identity 0,0,0,0, expected 1,2,1,3$/);
+    expect(callsTo(calls, "deleteProgram")).toHaveLength(callsTo(calls, "linkProgram").length);
+    expect(callsTo(calls, "deleteTransformFeedback")).toHaveLength(1);
   });
 
   it("releases everything when the drawer cannot be set up", () => {
@@ -143,5 +170,83 @@ describe("GpuBudgetLive", () => {
     particles.liveCount = 7000;
     expect(live.live(8000)).toBe(7000);
     expect(particles.countingLive).toBe(true);
+  });
+});
+
+describe("softwareRenderer", () => {
+  const withRenderer = (name: unknown, extension = true) =>
+    createFakeGl({ overrides: {
+      getExtension: (ext) => (extension && ext === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: "UNMASKED" } : null),
+      getParameter: (p) => (p === (extension ? "UNMASKED" : "RENDERER") ? name : 4096),
+    } }).gl;
+
+  it("names software renderers from Chrome, Firefox, Mesa and Windows", () => {
+    for (const name of [
+      "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+      "llvmpipe, or similar",
+      "ANGLE (Mesa, llvmpipe (LLVM 19.1.7, 256 bits), OpenGL 4.5)",
+      "softpipe",
+      "lavapipe",
+      "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0)",
+      "Google SwiftShader",
+    ]) expect(softwareRenderer(withRenderer(name)), name).toBe(name);
+  });
+
+  it("reads the masked name when the debug extension is missing", () => {
+    // Firefox can withhold the extension; its masked name still says "llvmpipe" on a software renderer.
+    expect(softwareRenderer(withRenderer("llvmpipe, or similar", false))).toBe("llvmpipe, or similar");
+  });
+
+  it("passes hardware renderers and hidden names", () => {
+    for (const name of [
+      "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)",
+      "Intel(R) HD Graphics 400, or similar",
+      "ANGLE (Qualcomm, Adreno (TM) 619, OpenGL ES 3.2)",
+      "Apple GPU",
+      "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    ]) expect(softwareRenderer(withRenderer(name)), name).toBeNull();
+    // Without the extension only the masked name is left, which says nothing.
+    expect(softwareRenderer(withRenderer("WebKit WebGL", false))).toBeNull();
+    expect(softwareRenderer(withRenderer(null))).toBeNull();
+  });
+});
+
+describe("chooseSimulation", () => {
+  afterEach(() => vi.restoreAllMocks());
+  const options = { cpu: false, capacity: 200, seed: 7, alwaysCount: false };
+
+  it("runs the GPU simulation on a hardware renderer that passes the self-check", () => {
+    const { gl } = healthyGl();
+    const { gpu, label } = chooseSimulation(gl, options);
+    expect(gpu?.particles.capacity).toBe(200);
+    expect(gpu?.particles.countingLive).toBe(false);
+    expect(label).toMatch(/^GPU \(self-check \d+\.\d ms\)$/);
+    expect(chooseSimulation(healthyGl().gl, { ...options, alwaysCount: true }).gpu?.particles.countingLive).toBe(true);
+  });
+
+  it("creates no GPU resources at all with ?cpu", () => {
+    const { gl, calls } = healthyGl();
+    expect(chooseSimulation(gl, { ...options, cpu: true })).toEqual({ gpu: null, label: "CPU (?cpu)" });
+    expect(calls).toEqual([]);
+  });
+
+  it("keeps software renderers on the CPU without creating GPU resources", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const { gl, calls } = healthyGl({
+      getExtension: (ext) => (ext === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: "UNMASKED" } : null),
+      getParameter: (p) => (p === "UNMASKED" ? "llvmpipe, or similar" : 4096),
+    });
+    expect(chooseSimulation(gl, options)).toEqual({ gpu: null, label: "CPU (software WebGL)" });
+    expect(calls.filter(([method]) => method.startsWith("create"))).toEqual([]);
+    expect(info).toHaveBeenCalledWith("Software WebGL (llvmpipe, or similar), using the CPU simulation");
+  });
+
+  it("falls back to the CPU with a warning when setup or the self-check fails", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(chooseSimulation(createFakeGl({ overrides: { getParameter: () => 0 } }).gl, options)).toEqual({ gpu: null, label: "CPU (GPU unavailable)" });
+    expect(warn).toHaveBeenLastCalledWith("GPU simulation unavailable, using the CPU:", expect.objectContaining({ message: expect.stringMatching(/GPU motion unsupported/) }));
+    // A driver that runs everything but gets the integer work wrong.
+    expect(chooseSimulation(createFakeGl().gl, options)).toEqual({ gpu: null, label: "CPU (GPU unavailable)" });
+    expect(warn).toHaveBeenLastCalledWith("GPU simulation unavailable, using the CPU:", expect.objectContaining({ message: expect.stringMatching(/^GPU self-check failed/) }));
   });
 });

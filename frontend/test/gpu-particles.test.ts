@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { LOOK } from "../src/config";
 import { GPU_DRAIN_SECONDS } from "../src/sim/gpu-lifecycle";
 import { GPU_COUNT_EVERY, GpuParticles } from "../src/sim/gpu-particles";
+import { buildGpuSelfCheck, CHECK_DT } from "../src/sim/gpu-self-check";
 import { FlowField } from "../src/sim/noise";
 import { MAX_STREAMS, StreamSet } from "../src/sim/streams";
 import { callsTo, createFakeGl, type Call } from "./fake-gl";
@@ -568,6 +569,87 @@ describe("active horizon", () => {
     const ready = inputs();
     for (const dt of [NaN, Infinity, 1 / 360, 0.2]) expect(() => gpu.step(dt, ready.streams, ready.field, 1)).toThrow("GPU step");
     expect(() => gpu.step(0.1, new StreamSet(1), new FlowField(() => 0.5), 1)).toThrow("flow grid");
+    gpu.dispose();
+  });
+});
+
+describe("GPU self-check steps", () => {
+  /** Runs the check's steps on a fresh simulation of `capacity` slots, with `overrides` on the fake. */
+  function run(capacity: number, overrides: Record<string, (...args: unknown[]) => unknown> = {}) {
+    const { gl, calls } = createFakeGl({ overrides });
+    const gpu = new GpuParticles(gl, capacity, 42);
+    const check = buildGpuSelfCheck(capacity);
+    const out = new ArrayBuffer(check.state.byteLength);
+    const start = calls.length;
+    return { gl, calls, gpu, check, out, start };
+  }
+
+  it("loads the fixture, scans all slots, runs a step with births and one without, and reads back once", () => {
+    const { calls, gpu, check, out, start } = run(1000);
+    const first = gpu.stateBuffer;
+    gpu.limit = 900;
+    gpu.runCheckSteps(check, out);
+    const steps = calls.slice(start);
+    const loads = callsTo(steps, "bufferSubData");
+    expect(loads).toHaveLength(1);
+    expect((loads[0][2] as Uint8Array).buffer).toBe(check.state);
+    // Flag pass, ten prefix passes over 1,000 slots, then two feedback passes over every slot.
+    expect(callsTo(steps, "drawArrays")).toEqual([["POINTS", 0, 1000], ...Array(10).fill(["TRIANGLES", 0, 3]), ["POINTS", 0, 1000], ["POINTS", 0, 1000]]);
+    expect(uniformCalls(calls, "u_enabled", start)).toEqual([[1], [0]]);
+    expect(uniformCalls(calls, "u_limit", start)).toEqual([[check.limit], [check.limit]]);
+    expect(uniformCalls(calls, "u_dt", start)).toEqual([[CHECK_DT], [CHECK_DT]]);
+    // Aspect 1: the right bound is Float32(1.1).
+    expect(uniformCalls(calls, "u_bounds", start)[0][2]).toBe(Math.fround(1.1));
+    expect(callsTo(steps, "texSubImage2D")[0][8]).toBe(check.commands);
+    const reads = callsTo(steps, "getBufferSubData");
+    expect(reads).toHaveLength(1);
+    expect((reads[0][2] as Uint8Array).buffer).toBe(out);
+    // The second pass wrote back into the buffer the fixture was loaded into, which is read and stays current.
+    const read = steps.findIndex(([method]) => method === "getBufferSubData");
+    expect(steps.slice(0, read).filter(([method]) => method === "bindBuffer").at(-1)).toEqual(["bindBuffer", "ARRAY_BUFFER", first]);
+    expect(gpu.stateBuffer).toBe(first);
+    expect(gpu.limit).toBe(900);
+    gpu.dispose();
+  });
+
+  it("leaves both state buffers zeroed and the commands cleared, and the first step sizes the flow texture", () => {
+    const { calls, gpu, check, out, start } = run(100);
+    gpu.runCheckSteps(check, out);
+    const read = calls.findIndex(([method]) => method === "getBufferSubData");
+    const after = calls.slice(read);
+    expect(callsTo(after, "bufferData")).toEqual([["ARRAY_BUFFER", 100 * 64, "DYNAMIC_COPY"], ["ARRAY_BUFFER", 100 * 64, "DYNAMIC_COPY"]]);
+    const cleared = callsTo(after, "texSubImage2D").at(-1)![8] as Uint32Array;
+    expect(cleared).toHaveLength(MAX_STREAMS * 4);
+    expect(cleared.every((word) => word === 0)).toBe(true);
+    expect(callsTo(calls.slice(start), "texImage2D")).toEqual([["TEXTURE_2D", 0, "RG32F", 2, 2, 0, "RG", "FLOAT", null]]);
+    const { streams, field } = inputs();
+    const next = calls.length;
+    gpu.step(0.1, streams, field, 1);
+    expect(callsTo(calls.slice(next), "texImage2D")).toEqual([["TEXTURE_2D", 0, "RG32F", field.gridCols, field.gridRows, 0, "RG", "FLOAT", null]]);
+    gpu.dispose();
+  });
+
+  it("cleans up and restores the limit when a GL call fails", () => {
+    const { calls, gpu, check, out } = run(100, { getBufferSubData: () => { throw new Error("lost"); } });
+    expect(() => gpu.runCheckSteps(check, out)).toThrow("lost");
+    expect(gpu.limit).toBe(100);
+    const read = calls.findIndex(([method]) => method === "getBufferSubData");
+    expect(callsTo(calls.slice(read), "bufferData")).toHaveLength(2);
+    expect(calls.at(-1)).toEqual(["bindTexture", "TEXTURE_2D", null]);
+    gpu.dispose();
+  });
+
+  it("runs only before the first step, with data that fits the pool", () => {
+    const { gpu, check, out } = run(100);
+    const wrong = new ArrayBuffer(64);
+    expect(() => gpu.runCheckSteps({ ...check, state: wrong }, out)).toThrow("Invalid GPU self-check data");
+    expect(() => gpu.runCheckSteps(check, wrong)).toThrow("Invalid GPU self-check data");
+    expect(() => gpu.runCheckSteps({ ...check, commands: new Uint32Array(4) }, out)).toThrow("Invalid GPU self-check data");
+    for (const limit of [-1, 101, 1.5]) expect(() => gpu.runCheckSteps({ ...check, limit }, out)).toThrow("Invalid GPU limit");
+    expect(() => gpu.runCheckSteps({ ...check, dt: 1 / 1000 }, out)).toThrow("GPU step");
+    const { streams, field } = inputs();
+    gpu.step(0.1, streams, field, 1);
+    expect(() => gpu.runCheckSteps(check, out)).toThrow("before the first step");
     gpu.dispose();
   });
 });

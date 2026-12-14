@@ -8,13 +8,15 @@ import { GPU_FEEDBACK_VARYINGS, GPU_IDENTITY_OFFSET_BYTES, GPU_LIFETIME_OFFSET_B
 import { FLOW_CELL, type FlowField } from "./noise";
 import { GpuFreeScan } from "./gpu-free-scan";
 import { effectiveGpuStep, GPU_DRAIN_SECONDS, GpuLifecycle } from "./gpu-lifecycle";
+import type { GpuSelfCheckInput } from "./gpu-self-check";
 import { MAX_STREAMS, type StreamSet } from "./streams";
 
 /** Steps between live-count readbacks while counting; one is in flight at a time. */
 export const GPU_COUNT_EVERY = 12;
 
 /**
- * Isolated transform-feedback experiment; production continues to use ParticleSystem.
+ * The particle simulation on the GPU (transform feedback), which the page runs where WebGL2 is
+ * hardware-accelerated; `ParticleSystem` is the fallback and the reference.
  *
  * Steps and draws cover only the slots below an active horizon. Free ranks run upwards from slot 0
  * and births never exceed `limit - live`, so every birth lands below `limit`, and below 0 on a step
@@ -157,8 +159,6 @@ export class GpuParticles {
       this.hue = fract(this.hue + LOOK.hueRotate * dt);
       return;
     }
-    const gl = this.gl;
-    let begun = false;
     const count = this.counting && this.countSync === null && ++this.stepsSinceCount >= GPU_COUNT_EVERY;
     try {
       // Without requests no slot reads a free rank, so the scan would be wasted unless a count is
@@ -166,34 +166,128 @@ export class GpuParticles {
       if (births || count) this.scan!.scan(this.stateBuffer, this.horizon);
       if (count) this.requestCount();
       this.uploadInputs(streams, field);
-      const u = this.uniforms;
-      gl.useProgram(this.program!.program);
-      if (this.horizonSet !== this.horizon) {
-        gl.uniform1i(u.capacity, this.horizon);
-        this.horizonSet = this.horizon;
+      this.transform(births, dt, aspect);
+      this.hue = fract(this.hue + LOOK.hueRotate * dt);
+    } finally {
+      this.clearBindings();
+    }
+  }
+
+  /**
+   * For the startup self-check (`gpu-self-check.ts`) only, before the first `step`: loads the check's
+   * state into the current buffer, runs one step over every slot with its commands as birth requests at
+   * its limit, the free scan first, then one without births, both `dt` long at aspect 1 with zero stream
+   * and flow data, and reads the result into `out` with one synchronous readback. Afterwards both state
+   * buffers and the inputs it set are zeroed, and the current buffer and limit are as before, so the river
+   * starts as it would without the check.
+   */
+  runCheckSteps(check: GpuSelfCheckInput, out: ArrayBuffer): void {
+    this.assertCheckInput(check, out);
+    const dt = effectiveGpuStep(check.dt);
+    const gl = this.gl;
+    const limitBefore = this.limit;
+    this.limit = check.limit;
+    try {
+      this.loadCheckInput(check);
+      this.transform(true, dt, 1);
+      // The first pass's output is the second's input; release it as output first, as between steps.
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+      gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
+      this.transform(false, dt, 1);
+      // WebGL refuses to bind a buffer that is still a feedback output to another target.
+      this.clearBindings();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[this.current]);
+      gl.getBufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(out));
+    } finally {
+      try {
+        this.zeroCheckState();
+      } finally {
+        // The first step gives the flow texture its real size.
+        this.cols = this.rows = 0;
+        this.limit = limitBefore;
+        this.clearBindings();
       }
-      gl.uniform1ui(u.limit, this.limit);
-      gl.uniform1i(u.enabled, births ? 1 : 0);
-      gl.uniform1f(u.dt, dt);
-      // Float32(-0.1) is below the CPU double bound; Float32(1.08) is above it.
-      // Equality at those rounded values is therefore a death on the CPU too.
-      const upper = Math.fround(aspect + 0.1);
-      gl.uniform4f(u.bounds, Math.fround(-0.1), Math.fround(1.08), upper, upper > aspect + 0.1 ? 1 : 0);
-      gl.uniform3f(u.physics, LOOK.steer, LOOK.maxSlope, 1 - Math.exp(-dt / LOOK.inertia));
-      gl.bindVertexArray(this.vaos[this.current]);
-      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.feedback);
-      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, this.buffers[1 - this.current]);
-      gl.enable(gl.RASTERIZER_DISCARD);
-      gl.beginTransformFeedback(gl.POINTS);
-      begun = true;
+    }
+  }
+
+  private assertCheckInput(check: GpuSelfCheckInput, out: ArrayBuffer): void {
+    if (this.clock !== 0) throw new Error("The GPU self-check runs before the first step");
+    if (!this.fitsPool(check, out)) throw new Error("Invalid GPU self-check data");
+    if (!this.lifecycle.acceptsLimit(check.limit)) throw new Error("Invalid GPU limit");
+  }
+
+  /** Whether the check's state, commands and readback have this pool's sizes. */
+  private fitsPool(check: GpuSelfCheckInput, out: ArrayBuffer): boolean {
+    const bytes = this.capacity * GPU_STATE_STRIDE_BYTES;
+    return check.state.byteLength === bytes && out.byteLength === bytes && check.commands.length === MAX_STREAMS * 4;
+  }
+
+  /** The check's state, commands and zero flow data, with the free scan run on that state. */
+  private loadCheckInput(check: GpuSelfCheckInput): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[this.current]);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(check.state));
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.scan!.scan(this.stateBuffer, this.capacity);
+    // The flow texture has no storage before the first step; zeros, like the stream texture since creation.
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.textures[0]);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 2, 2, 0, gl.RG, gl.FLOAT, null);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.streamTexture);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.commandTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, MAX_STREAMS, gl.RGBA_INTEGER, gl.UNSIGNED_INT, check.commands);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.scan!.prefixTexture);
+  }
+
+  /** Zero-filled storage again: every slot dead, as after construction, and no commands. */
+  private zeroCheckState(): void {
+    const gl = this.gl;
+    for (const buffer of this.buffers) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, this.capacity * GPU_STATE_STRIDE_BYTES, gl.DYNAMIC_COPY);
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.commandTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, MAX_STREAMS, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(MAX_STREAMS * 4));
+  }
+
+  /**
+   * One transform-feedback pass over the active slots, from the current state buffer into the other,
+   * which then becomes current. Inputs and textures are bound by the caller.
+   */
+  private transform(births: boolean, dt: number, aspect: number): void {
+    const gl = this.gl;
+    const u = this.uniforms;
+    gl.useProgram(this.program!.program);
+    if (this.horizonSet !== this.horizon) {
+      gl.uniform1i(u.capacity, this.horizon);
+      this.horizonSet = this.horizon;
+    }
+    gl.uniform1ui(u.limit, this.limit);
+    gl.uniform1i(u.enabled, births ? 1 : 0);
+    gl.uniform1f(u.dt, dt);
+    // Float32(-0.1) is below the CPU double bound; Float32(1.08) is above it.
+    // Equality at those rounded values is therefore a death on the CPU too.
+    const upper = Math.fround(aspect + 0.1);
+    gl.uniform4f(u.bounds, Math.fround(-0.1), Math.fround(1.08), upper, upper > aspect + 0.1 ? 1 : 0);
+    gl.uniform3f(u.physics, LOOK.steer, LOOK.maxSlope, 1 - Math.exp(-dt / LOOK.inertia));
+    gl.bindVertexArray(this.vaos[this.current]);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.feedback);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, this.buffers[1 - this.current]);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    gl.beginTransformFeedback(gl.POINTS);
+    let begun = true;
+    try {
       gl.drawArrays(gl.POINTS, 0, this.horizon);
       begun = false;
       gl.endTransformFeedback();
-      this.current = 1 - this.current;
-      this.hue = fract(this.hue + LOOK.hueRotate * dt);
     } finally {
-      try { if (begun) gl.endTransformFeedback(); } finally { this.clearBindings(); }
+      if (begun) gl.endTransformFeedback();
     }
+    this.current = 1 - this.current;
   }
 
   /** Release all resources, including partially constructed experiments. */
