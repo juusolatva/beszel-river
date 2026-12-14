@@ -11,6 +11,8 @@ export interface Stats {
   simMs: number;
   /** Where particles are simulated, "CPU" or "GPU", with the reason for the CPU or the self-check time. */
   backend: string;
+  /** Canvas size in pixels, which `?scale` lowers. */
+  canvas: string;
 }
 
 const STYLE = `
@@ -137,7 +139,7 @@ export function mountDebugPanel(target: DebugTarget, stats: Stats): void {
   build();
   let shownFrame: Frame | null = null;
   setInterval(() => {
-    header.textContent = `${stats.fps.toFixed(0)} fps · ${stats.particles ?? "?"}/${stats.limit} particles · ${stats.backend} sim ${stats.simMs.toFixed(1)} ms`;
+    header.textContent = `${stats.fps.toFixed(0)} fps · ${stats.particles ?? "?"}/${stats.limit} particles · ${stats.backend} sim ${stats.simMs.toFixed(1)} ms · ${stats.canvas}`;
     if (target.demo !== built) build();
     if (!target.demo && target.frame !== shownFrame) {
       shownFrame = target.frame;

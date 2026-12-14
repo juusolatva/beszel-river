@@ -81,21 +81,22 @@ else {
   source.start(onFrame);
 }
 
+const stats: Stats = { fps: 0, particles: gpu ? null : 0, limit: config.particles, simMs: 0, backend, canvas: "" };
 let aspect = 1;
 let pixelRatio = 1;
 const resize = (): void => {
-  pixelRatio = Math.min(window.devicePixelRatio || 1, LOOK.devicePixelRatioCap);
+  pixelRatio = Math.min(window.devicePixelRatio || 1, LOOK.devicePixelRatioCap) * config.scale;
   const width = Math.max(1, Math.round(canvas.clientWidth * pixelRatio));
   const height = Math.max(1, Math.round(canvas.clientHeight * pixelRatio));
   canvas.width = width;
   canvas.height = height;
+  stats.canvas = `${width}×${height}`;
   aspect = width / height;
   renderer.resize(width, height);
 };
 addEventListener("resize", resize);
 resize();
 
-const stats: Stats = { fps: 0, particles: gpu ? null : 0, limit: config.particles, simMs: 0, backend };
 if (config.debug) mountDebugPanel(debug, stats);
 
 let last: number | undefined;

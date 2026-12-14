@@ -15,6 +15,7 @@ describe("readConfig", () => {
       demoIntervalMs: 1000,
       debug: false,
       cpu: false,
+      scale: 1,
     });
     expect(config.seed).toBeGreaterThanOrEqual(0);
     expect(config.seed).toBeLessThanOrEqual(2 ** 31);
@@ -30,8 +31,17 @@ describe("readConfig", () => {
       .toMatchObject({ particles: 4000, particlesFixed: true, motion: 0.5 });
   });
 
+  it("clamps the drawing scale to 0.25–1 and ignores non-numbers", () => {
+    const scale = (search: string) => readConfig(search, noMedia).scale;
+    expect(scale("?scale=0.75")).toBe(0.75);
+    expect(scale("?scale=0.1")).toBe(0.25);
+    expect(scale("?scale=2")).toBe(1);
+    expect(scale("?scale=abc")).toBe(1);
+    expect(scale("?scale")).toBe(1);
+  });
+
   it("parses flags, clamps integer parameters, and ignores non-numbers", () => {
-    expect(readConfig("?demo&debug&cpu&particles=50000&streams=10&interval=5000&seed=123", noMedia)).toEqual({
+    expect(readConfig("?demo&debug&cpu&particles=50000&streams=10&interval=5000&seed=123&scale=0.5", noMedia)).toEqual({
       particles: 10000,
       particlesFixed: true,
       motion: 1,
@@ -41,6 +51,7 @@ describe("readConfig", () => {
       seed: 123,
       debug: true,
       cpu: true,
+      scale: 0.5,
     });
     // `?gpu` opted in before the GPU became the default; old links keep working and change nothing.
     expect(readConfig("?gpu&seed=1", noMedia)).toEqual(readConfig("?seed=1", noMedia));
