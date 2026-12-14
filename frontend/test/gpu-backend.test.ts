@@ -192,6 +192,11 @@ describe("softwareRenderer", () => {
     ]) expect(softwareRenderer(withRenderer(name)), name).toBe(name);
   });
 
+  it("reads the masked name when the debug extension is missing", () => {
+    // Firefox can withhold the extension; its masked name still says "llvmpipe" on a software renderer.
+    expect(softwareRenderer(withRenderer("llvmpipe, or similar", false))).toBe("llvmpipe, or similar");
+  });
+
   it("passes hardware renderers and hidden names", () => {
     for (const name of [
       "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)",
