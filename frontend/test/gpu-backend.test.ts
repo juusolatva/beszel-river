@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { LOOK } from "../src/config";
 import { createGpuBackend, GpuBudgetLive, GpuStepClock, MIN_GPU_STEP } from "../src/gpu-backend";
 import { effectiveGpuStep } from "../src/sim/gpu-lifecycle";
-import { callsTo, createFakeGl } from "./fake-gl";
+import { callsTo, createFakeGl, type FakeGlOptions } from "./fake-gl";
+import { selfCheckReadback } from "./fixtures/gpu-self-check";
+
+/** A fake context whose driver passes the self-check, with `overrides` on top. */
+function healthyGl(overrides: FakeGlOptions["overrides"] = {}) {
+  return createFakeGl({ overrides: { getBufferSubData: selfCheckReadback(), ...overrides } });
+}
 
 describe("GpuStepClock", () => {
   it("passes ordinary intervals through as Float32 steps", () => {
@@ -60,7 +66,7 @@ describe("GpuStepClock", () => {
 
 describe("createGpuBackend", () => {
   it("prepares the drawer and turns spawning on", () => {
-    const { gl, calls } = createFakeGl();
+    const { gl, calls } = healthyGl();
     const { particles, drawer, clock, live } = createGpuBackend(gl, 12, 42);
     expect(clock.take(1 / 60)).toBe(Math.fround(1 / 60));
     // No readbacks in steady state; the limit is the pool size, so live <= limit holds.
@@ -76,6 +82,27 @@ describe("createGpuBackend", () => {
     calls.length = 0;
     drawer.prepare();
     expect(callsTo(calls, "linkProgram")).toEqual([]);
+  });
+
+  it("runs the self-check after every program is linked and before spawning, and times it", () => {
+    const { gl, calls } = healthyGl();
+    const now = vi.spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValueOnce(112.5);
+    const { particles, checkMs } = createGpuBackend(gl, 300, 42);
+    now.mockRestore();
+    expect(checkMs).toBe(12.5);
+    const read = calls.findIndex(([method]) => method === "getBufferSubData");
+    expect(read).toBeGreaterThan(calls.findLastIndex(([method]) => method === "linkProgram"));
+    expect((calls[read][3] as Uint8Array).byteLength).toBe(300 * 64);
+    expect(callsTo(calls, "getBufferSubData")).toHaveLength(1);
+    expect(particles.spawningEnabled).toBe(true);
+  });
+
+  it("releases everything and throws when the driver fails the self-check", () => {
+    // The fake writes nothing back: every slot reads as dead and zero.
+    const { gl, calls } = createFakeGl();
+    expect(() => createGpuBackend(gl, 300, 42)).toThrow(/^GPU self-check failed: slot 0 identity 0,0,0,0, expected 1,2,1,3$/);
+    expect(callsTo(calls, "deleteProgram").length).toBe(callsTo(calls, "linkProgram").length);
+    expect(callsTo(calls, "deleteTransformFeedback")).toHaveLength(1);
   });
 
   it("releases everything when the drawer cannot be set up", () => {

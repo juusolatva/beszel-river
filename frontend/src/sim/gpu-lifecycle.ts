@@ -54,7 +54,7 @@ export class GpuLifecycle {
 
   /** Consume whole requests even if GPU-local capacity later rejects them. */
   prepare(dt: number, streams: StreamSet, limit: number): void {
-    if (!this.isValidLimit(limit)) throw new Error("Invalid GPU limit");
+    if (!this.acceptsLimit(limit)) throw new Error("Invalid GPU limit");
     dt = effectiveGpuStep(dt);
     if (dt === 0) return;
     const rate = spawnRate(streams, limit);
@@ -66,7 +66,8 @@ export class GpuLifecycle {
     }
   }
 
-  private isValidLimit(limit: number): boolean {
+  /** Whether `limit` is a particle limit this pool accepts: a whole number from 0 to its capacity. */
+  acceptsLimit(limit: number): boolean {
     return Number.isInteger(limit) && limit >= 0 && limit <= this.capacity;
   }
 

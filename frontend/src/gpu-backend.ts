@@ -1,6 +1,7 @@
 import { LOOK } from "./config";
 import { GpuParticleDrawer } from "./render/gpu-particle-drawer";
 import { GpuParticles } from "./sim/gpu-particles";
+import { runGpuSelfCheck } from "./sim/gpu-self-check";
 
 /** Smallest positive step the GPU simulation accepts (`effectiveGpuStep`). */
 export const MIN_GPU_STEP = 1 / 256;
@@ -39,11 +40,14 @@ export interface GpuBackend {
   readonly drawer: GpuParticleDrawer;
   readonly clock: GpuStepClock;
   readonly live: GpuBudgetLive;
+  /** Wall-clock time the startup self-check took, ms, including the driver work it waited for. */
+  readonly checkMs: number;
 }
 
 /**
- * Sets up the GPU simulation with spawning on, and its drawer, compiling every shader now. WebGL2 can
- * exist while this fails (too-small limits, an incomplete integer target, a shader the driver rejects):
+ * Sets up the GPU simulation with spawning on, and its drawer, compiling every shader now, and runs the
+ * startup self-check (`gpu-self-check.ts`). WebGL2 can exist while this fails (too-small limits, an
+ * incomplete integer target, a shader the driver rejects, a driver that gets the integer work wrong):
  * then it releases whatever it made and throws, and the caller runs the CPU simulation instead.
  * `alwaysCount` reads the live count back throughout (`GpuBudgetLive`), for `?debug`.
  */
@@ -51,16 +55,20 @@ export function createGpuBackend(gl: WebGL2RenderingContext, capacity: number, s
   // The constructor releases its own resources when it throws.
   const particles = new GpuParticles(gl, capacity, seed);
   let drawer: GpuParticleDrawer | null = null;
+  let checkMs: number;
   try {
     drawer = new GpuParticleDrawer(gl, particles);
     drawer.prepare();
+    const start = performance.now();
+    runGpuSelfCheck(particles);
+    checkMs = performance.now() - start;
   } catch (error) {
     drawer?.dispose();
     particles.dispose();
     throw error;
   }
   particles.spawningEnabled = true;
-  return { particles, drawer, clock: new GpuStepClock(), live: new GpuBudgetLive(particles, alwaysCount) };
+  return { particles, drawer, clock: new GpuStepClock(), live: new GpuBudgetLive(particles, alwaysCount), checkMs };
 }
 
 /**
