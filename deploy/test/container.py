@@ -93,18 +93,27 @@ def snapshot(port):
 
 
 def check_page(port):
-    """The page, an asset and the stream on the public port; /healthz is not there."""
+    """The page, its scripts and the stream on the public port; /healthz is not there."""
     status, headers, body = request(port, "/")
     assert status == 200, status
     assert headers["content-type"] == "text/html; charset=utf-8", headers
     assert headers["content-security-policy"].startswith("default-src 'self'"), headers
     assert headers["cache-control"] == "no-cache", headers
+    # The policy allows no inline script: every script on the page has a relative src.
+    scripts = re.findall(r"<script\b[^>]*>", body)
+    assert scripts and all(re.search(r'src="\./assets/[^"]+\.js"', tag) for tag in scripts), scripts
     asset = re.search(r'src="\./(assets/[^"]+\.js)"', body)
-    assert asset, body
-    status, headers, _ = request(port, "/" + asset[1])
+    status, headers, script = request(port, "/" + asset[1])
     assert status == 200, status
     assert "immutable" in headers["cache-control"], headers
     assert headers["x-content-type-options"] == "nosniff", headers
+    # Every module the entry imports is served too, and together they carry the GPU simulation, the
+    # page's default (a transform-feedback call survives minification by name).
+    for module in sorted(set(re.findall(r"assets/[A-Za-z0-9_.-]+\.js", script)) - {asset[1]}):
+        status, _, more = request(port, "/" + module)
+        assert status == 200, (module, status)
+        script += more
+    assert "transformFeedbackVaryings" in script, "the GPU simulation is not in the page's scripts"
     assert request(port, "/healthz")[0] == 404
     frame = snapshot(port)
     assert frame["v"] == 1, frame

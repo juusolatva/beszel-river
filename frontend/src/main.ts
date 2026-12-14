@@ -1,7 +1,7 @@
 import type { Frame } from "@beszel-river/shared";
 import { LOOK, readConfig } from "./config";
 import { mountDebugPanel, type DebugTarget, type Stats } from "./debug/panel";
-import type { GpuBackend } from "./gpu-backend";
+import { chooseSimulation, type GpuBackend } from "./gpu-backend";
 import { Renderer } from "./render/renderer";
 import { ParticleBudget } from "./sim/budget";
 import { FlowField } from "./sim/noise";
@@ -26,18 +26,10 @@ if (!canvas || !gl) {
   throw new Error("WebGL2 is not available");
 }
 
-// `?gpu`: the experimental GPU simulation, or the CPU one when it cannot be set up on this device.
-// Loaded only then, so the default page does not download the GPU simulation.
-let gpu: GpuBackend | null = null;
-if (config.gpu) {
-  try {
-    const { createGpuBackend } = await import("./gpu-backend");
-    // `?debug` reads live counts back throughout, for the panel; otherwise only after a budget drop.
-    gpu = createGpuBackend(gl, config.particles, config.seed + 1, config.debug);
-  } catch (error) {
-    console.warn("GPU simulation unavailable, using the CPU:", error);
-  }
-}
+// The GPU simulation where WebGL2 is hardware-accelerated; the CPU one with `?cpu`, on a software renderer
+// and when the GPU one cannot be set up or fails its self-check. `?debug` reads GPU live counts back
+// throughout, for the panel; otherwise only after a budget drop.
+const { gpu, label: backend } = chooseSimulation(gl, { cpu: config.cpu, capacity: config.particles, seed: config.seed + 1, alwaysCount: config.debug });
 // The GPU's release policy keeps a draining slot until its particles must have died; the CPU's default
 // would release it while GPU particles still live and clip them.
 const streams = new StreamSet(config.motion, gpu?.particles.lifecycle.canRelease);
@@ -103,7 +95,7 @@ const resize = (): void => {
 addEventListener("resize", resize);
 resize();
 
-const stats: Stats = { fps: 0, particles: gpu ? null : 0, limit: config.particles, simMs: 0, backend: gpu ? "GPU" : "CPU" };
+const stats: Stats = { fps: 0, particles: gpu ? null : 0, limit: config.particles, simMs: 0, backend };
 if (config.debug) mountDebugPanel(debug, stats);
 
 let last: number | undefined;
