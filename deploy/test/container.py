@@ -99,10 +99,11 @@ def check_page(port):
     assert headers["content-type"] == "text/html; charset=utf-8", headers
     assert headers["content-security-policy"].startswith("default-src 'self'"), headers
     assert headers["cache-control"] == "no-cache", headers
-    # The policy allows no inline script: every script on the page has a relative src.
-    scripts = re.findall(r"<script\b[^>]*>", body)
-    assert scripts and all(re.search(r'src="\./assets/[^"]+\.js"', tag) for tag in scripts), scripts
-    asset = re.search(r'src="\./(assets/[^"]+\.js)"', body)
+    # The policy allows no inline script: every script on the page has a relative src. HTML tag and
+    # attribute names are case-insensitive, so the patterns are too.
+    scripts = re.findall(r"<script\b[^>]*>", body, re.IGNORECASE)
+    assert scripts and all(re.search(r'\bsrc="\./assets/[^"]+\.js"', tag, re.IGNORECASE) for tag in scripts), scripts
+    asset = re.search(r'\bsrc="\./(assets/[^"]+\.js)"', body, re.IGNORECASE)
     status, headers, script = request(port, "/" + asset[1])
     assert status == 200, status
     assert "immutable" in headers["cache-control"], headers
