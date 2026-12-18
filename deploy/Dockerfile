@@ -43,7 +43,9 @@ COPY package.json package-lock.json .npmrc ./
 COPY shared/package.json shared/
 COPY bridge/package.json bridge/
 COPY frontend/package.json frontend/
-RUN npm ci -w @beszel-river/bridge --omit=dev --ignore-scripts
+# --omit=optional drops oxc-parser's native binding, the only optional package in the bridge's
+# production tree: @sentry/node 11 depends on its bundler plugins, which the bridge never loads.
+RUN npm ci -w @beszel-river/bridge --omit=dev --omit=optional --ignore-scripts
 # These modules are installed for the build machine. A native addon would ship its binary in every
 # architecture's image, so stop here instead: such a dependency needs a per-architecture install.
 RUN ! find node_modules \( -name '*.node' -o -name binding.gyp \) | grep . || \
@@ -60,6 +62,8 @@ LABEL org.opencontainers.image.source="https://github.com/juusolatva/beszel-rive
 # Defaults for a plain docker run; compose.yml sets the same values so .env cannot change them.
 ENV NODE_ENV=production BIND_HOST=0.0.0.0 BIND_PORT=8787 STATIC_DIR=/app/frontend HEALTH_PORT=8788 \
     MIX_FILE=/config/mix.json
+# Ties Sentry events to the image version; used only when SENTRY_DSN is set.
+ENV SENTRY_RELEASE=beszel-river@$VERSION
 COPY --from=node /usr/local/bin/node /usr/local/bin/
 COPY --from=node /usr/lib/libstdc++.so.6 /usr/lib/libgcc_s.so.1 /usr/lib/
 WORKDIR /app

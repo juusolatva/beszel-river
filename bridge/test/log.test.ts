@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { log } from "../src/log.js";
+import { describeError, flushLogs, log, setLogSink } from "../src/log.js";
 
 describe("log", () => {
   let stdout: string[];
@@ -72,5 +72,36 @@ describe("log", () => {
       "ERROR c: null\n",
       "ERROR d: [object Object]\n",
     ]);
+  });
+
+  it("hands each line to the sink with its raw error, and flushes through it", async () => {
+    const write = vi.fn();
+    const flush = vi.fn().mockResolvedValue(true);
+    setLogSink({ write, flush });
+    try {
+      const error = new Error("broken");
+      log("info", "hello");
+      log("error", "failed", error);
+      await flushLogs(500);
+      expect(write.mock.calls).toEqual([
+        ["info", "hello", undefined],
+        ["error", "failed", error],
+      ]);
+      expect(flush).toHaveBeenCalledWith(500);
+    } finally {
+      setLogSink(undefined);
+    }
+    log("info", "after");
+    expect(write).toHaveBeenCalledTimes(2);
+    await expect(flushLogs()).resolves.toBeUndefined();
+  });
+});
+
+describe("describeError", () => {
+  it("keeps only the path of HTTP causes when redacting, with record IDs replaced", () => {
+    const cause = { status: 404, url: "https://user:secret@hub:8090/api/collections/systems/records/abc123?filter=(system='abc123')" }; // betterleaks:allow -- synthetic URL credentials
+    expect(describeError(new Error("Not found.", { cause }), { redactUrls: true })).toBe("Not found. ← HTTP 404 /api/collections/systems/records/:id");
+    expect(describeError({ status: 400, url: "http://hub/api/collections/system_stats/records?filter=x" }, { redactUrls: true })).toBe("HTTP 400 /api/collections/system_stats/records");
+    expect(describeError({ status: 403, url: "http://[" }, { redactUrls: true })).toBe("HTTP 403 [invalid URL]");
   });
 });

@@ -12,6 +12,8 @@ let directory: string;
 beforeEach(() => {
   vi.resetModules();
   vi.stubEnv("NODE_ENV", "production");
+  // Startup tests must never report to a developer's Sentry project.
+  vi.stubEnv("SENTRY_DSN", "");
   // Startup tests must never read a developer's ignored .env.
   vi.spyOn(process, "loadEnvFile").mockImplementation(() => undefined);
   directory = mkdtempSync(join(tmpdir(), "river-startup-"));

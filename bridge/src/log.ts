@@ -1,23 +1,53 @@
 type Level = "info" | "warn" | "error";
 
-/** Error message with its `cause` chain, e.g. "Something went wrong. ← fetch failed ← connect ECONNREFUSED". */
-function describe(error: unknown, depth = 0): string {
+/** Where log lines go besides stdout and stderr: error reporting (`sentry.ts`), when it is on. */
+export interface LogSink {
+  write(level: Level, message: string, error: unknown): void;
+  /** Resolves once queued events are sent, or after `timeoutMs`. */
+  flush(timeoutMs: number): Promise<unknown>;
+}
+
+let sink: LogSink | undefined;
+
+/** Hands every later log line to `next` as well; `undefined` stops that. */
+export function setLogSink(next: LogSink | undefined): void {
+  sink = next;
+}
+
+/** Waits for the sink, if any, to send what it has queued; call before `process.exit`. */
+export async function flushLogs(timeoutMs = 2000): Promise<void> {
+  await sink?.flush(timeoutMs);
+}
+
+/**
+ * Error message with its `cause` chain, e.g. "Something went wrong. ← fetch failed ← connect ECONNREFUSED".
+ * With `redactUrls`, an HTTP cause keeps only its path, with record IDs replaced: query strings carry
+ * filters on system IDs, and record paths carry the IDs themselves.
+ */
+export function describeError(error: unknown, options: { redactUrls?: boolean } = {}, depth = 0): string {
   // A depth cap also terminates cyclic cause chains.
   if (depth >= 5) return "[cause chain truncated]";
   // The PocketBase SDK sets an HTTP error's cause to a plain { url, status, data } object.
   const http = error as { url?: unknown; status?: unknown } | null;
   if (!(error instanceof Error) && typeof http?.status === "number" && typeof http.url === "string") {
-    const url = URL.parse(http.url);
-    if (url) url.username = url.password = "";
-    return `HTTP ${http.status} ${url?.href ?? "[invalid URL]"}`;
+    return `HTTP ${http.status} ${describeUrl(http.url, options.redactUrls === true)}`;
   }
   if (!(error instanceof Error)) return String(error);
-  return error.cause === undefined ? error.message : `${error.message} ← ${describe(error.cause, depth + 1)}`;
+  return error.cause === undefined ? error.message : `${error.message} ← ${describeError(error.cause, options, depth + 1)}`;
+}
+
+function describeUrl(href: string, redact: boolean): string {
+  const url = URL.parse(href);
+  if (!url) return "[invalid URL]";
+  if (redact) return url.pathname.replace(/(\/records\/)[^/]+/g, "$1:id");
+  url.username = url.password = "";
+  return url.href;
 }
 
 export function log(level: Level, message: string, error?: unknown): void {
-  const cause = error === undefined ? "" : `: ${describe(error)}`;
+  const cause = error === undefined ? "" : `: ${describeError(error)}`;
   const line = `${new Date().toISOString()} ${level.toUpperCase()} ${message}${cause}`.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   if (level === "info") process.stdout.write(line + "\n");
   else process.stderr.write(line + "\n");
+  sink?.write(level, message, error);
 }

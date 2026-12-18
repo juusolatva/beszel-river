@@ -5,9 +5,10 @@ import { RealtimeSource } from "./beszel/realtime-source.js";
 import { SystemsSource } from "./beszel/systems-source.js";
 import { configWarnings, loadConfig, type Config } from "./config.js";
 import { HealthServer } from "./health.js";
-import { log } from "./log.js";
+import { flushLogs, log } from "./log.js";
 import { HostTable } from "./pipeline/hosts.js";
 import { loadMixConfig, TICK_S } from "./pipeline/mix.js";
+import { startSentry } from "./sentry.js";
 import { StreamServer } from "./server.js";
 import { loadStaticFiles } from "./static.js";
 import { UpstreamWatch } from "./upstream.js";
@@ -17,11 +18,14 @@ const BROADCAST_DEBOUNCE_MS = 250;
 const REALTIME_LINGER_MS = 30_000;
 
 if (existsSync(".env")) process.loadEnvFile(".env");
+// Before the configuration, so a configuration error is reported too.
+if (await startSentry(process.env)) log("info", "Reporting errors and logs to Sentry");
 let config: Config;
 try {
   config = loadConfig(process.env);
 } catch (error) {
   log("error", (error as Error).message);
+  await flushLogs();
   process.exit(1);
 }
 for (const secret of ["BESZEL_PASSWORD", "BESZEL_TOKEN", "STREAM_SALT"]) delete process.env[secret];
@@ -138,12 +142,17 @@ void connect();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     log("info", `${signal} received, shutting down`);
-    void Promise.all([server.close(), health?.close(), client.close()]).then(
-      () => process.exit(0),
-      (error: unknown) => {
-        log("error", "Shutdown failed", error);
-        process.exit(1);
-      },
-    );
+    void Promise.all([server.close(), health?.close(), client.close()])
+      .then(
+        () => 0,
+        (error: unknown) => {
+          log("error", "Shutdown failed", error);
+          return 1;
+        },
+      )
+      .then(async (code) => {
+        await flushLogs();
+        process.exit(code);
+      });
   });
 }

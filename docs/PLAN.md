@@ -15,6 +15,7 @@ A public web page showing a continuous river of rainbow-coloured particles with 
 | Bridge dev runner | `tsx` 4.23.15 | Watch mode without a build step. |
 | Bridge HTTP | `node:http`, no framework | A few fixed routes: `/stream`, `/healthz` and, with `STATIC_DIR`, the page's files loaded at startup. |
 | Beszel client | `pocketbase` 0.29.0 + `eventsource` 5.1.5 | The SDK handles login refresh and realtime reconnects; Node needs an `EventSource` polyfill for it. |
+| Error reporting | Optional `@sentry/node` 11.27.0 in the bridge, errors and logs only, on when `SENTRY_DSN` is set | Hub outages and failures in record processing otherwise show up only in the container's logs. The SDK is loaded only with a DSN, so the published image without one opens no extra connection. See "Error reporting". |
 | Browser transport | Server-Sent Events | One-way, browser `EventSource` reconnects by itself, simple through nginx. |
 | Frontend build | `vite` 8.3.8 | Dev server with proxy, static production build. |
 | Rendering | Raw WebGL2, no library; particles simulated on the GPU with transform feedback where WebGL2 is hardware-accelerated, on the CPU otherwise | Small needs: a few shaders and two framebuffers. The GPU path cut callback work by 43–83 % in the acceptance runs ("GPU production proposal"); the CPU path stays as the fallback and the reference. |
@@ -194,12 +195,28 @@ Environment variables (templates: `bridge/.env.example`; for the container `depl
 | `MAX_STREAMS` | `500` | Concurrent `/stream` responses in total; beyond it, 503. A whole number of at least 1. |
 | `MAX_STREAMS_PER_CLIENT` | (none) | Concurrent `/stream` responses per client, keyed like nginx's limit (an IPv4 address, an IPv6 `/64`); beyond it, 429. Unset: no per-client limit in the bridge. |
 | `TRUST_FORWARDED_FOR` | `false` | `true` keys clients by the last `X-Forwarded-For` entry instead of the connection's address. Needs `MAX_STREAMS_PER_CLIENT`. See "HTTP API". |
+| `SENTRY_DSN` | (none) | Turns on error reporting to this Sentry project; unset, the SDK is not even loaded. See "Error reporting". |
+| `SENTRY_ENVIRONMENT` | `production` | Sentry environment, e.g. `development` for a local bridge. |
+| `SENTRY_RELEASE` | (none; the image sets `beszel-river@<version>`) | Sentry release the events belong to. |
 
 Mixing weights are read from the configured `MIX_FILE` (`bridge/mix.json` by default). A missing, unreadable or invalid file stops startup before the bridge listens or authenticates to the hub, in every environment and deployment. Startup never substitutes the public example: losing a private recipe must not enable its known filament mapping. For local development or isolated CI smoke tests only, an operator may explicitly select `MIX_FILE=mix.example.json`. `mix.json` is git-ignored at any depth, so the recipe stays out of the public repository. Format: each channel is `clamp01(bias + Σ weight × (feature − center))`, smoothed with time constant `tau` seconds; features are `cpu`, `mem`, `net`, `netChange`, `disk`, `diskChange`, `load`, `burst`, `txShare`, `temp`.
 
 The optional `filaments` entry maps each value of the per-core profile the same way. Omitted or `null` disables filaments; enabling them requires explicit finite `bias`, `center`, `weight` and `tau` values, with `tau >= 0`. Incomplete sections fail startup. There is no implicit recipe: the old defaults (0, 0, 1, 3 s) preserved normalized CPU percentages, and sorting public filament arrays recovered profile extrema despite daily shuffling. Smoothing and rounding reduce precision but do not hide sustained CPU levels. An explicit recipe is an operator choice to publish a transformed CPU profile, not a confidentiality guarantee; leave it disabled if those levels must remain private. A wide enough spread also shows that a host has reported more than one core, since a single core feeds all six values the same input (only a lower bound, not a count). Existing partial recipes must be completed deliberately or removed; copies of the earlier example need `"center": 0` added. The example includes every field and its public weights must still be changed before production use.
 
 The optional `pulseScatter` entry (`jitter`, `rate`, `max`, `window`; defaults 5 s, 2, 2, 50 s) spreads the pulse of each minute record out, and the optional `glide` (default 60 s) its other channels, see "Minute records"; each missing field takes its default. `window` must leave room for the later pulses, at least `max` × (`pulseDecay` + 2 s), and `jitter` + `window` must be at most 55 s, so every pulse fires before the next record. `"jitter": 0`, `"max": 0` and `"glide": 0` together apply each minute record at once, with one pulse, as before the scattering.
+
+### Error reporting
+
+With `SENTRY_DSN` set, the bridge loads `@sentry/node` at startup, before reading the rest of its configuration (`bridge/src/sentry.ts`), and the operator's own Sentry project receives:
+
+- every log line (`bridge/src/log.ts`) as a Sentry log, with the cause chain; an HTTP cause keeps only its path, with record IDs replaced by `:id` and the query string (filters on system IDs) dropped;
+- warnings and errors that carry an `Error`, and errors without one, as issue events with their stack trace and the source lines around each frame (the public build). One event per kind of failure per 15 minutes (`ISSUE_THROTTLE_MS`), so a hub outage cannot use up the quota; the log lines still go out every time;
+- crashes: uncaught exceptions and unhandled rejections, which still end the process as in plain Node (the SDK's default would keep it running after a rejection);
+- the runtime, OS and machine details the SDK adds by itself (CPU model, memory, kernel). Sentry also derives a rough location from the address the bridge sends from.
+
+It sends no tracing (spans of hub requests would carry system IDs in their paths), no breadcrumbs (they would record hub request URLs), no request headers, bodies, cookies or query strings, no viewer addresses, no local variables (the bridge holds the hub credentials and the salt), no server name, and no `sentry-trace` or `baggage` headers to the hub. Frames, metrics and records never reach it. Log lines can name the hub's address and the bridge user's email (the login lines), as the container's own logs do. This is the one place where data leaves the bridge for somewhere other than the page: it goes to the operator, not to viewers, and is off by default.
+
+To add a kind of data, change `sentryOptions` and its test (`bridge/test/sentry.test.ts`), and update this section. The `dataCollection` options are checked against `ExhaustiveDataCollection`, so an SDK update that adds a category fails the type check until it is decided here.
 
 ### Pipeline
 
