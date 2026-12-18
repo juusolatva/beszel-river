@@ -1,5 +1,5 @@
 import type * as SentryNode from "@sentry/node";
-import { describeError, setLogSink, type LogSink } from "./log.js";
+import { describeError, log, redactUrlsIn, setLogSink, type LogSink } from "./log.js";
 
 /** The parts of `@sentry/node` the bridge uses; tests pass a fake. */
 export type SentrySdk = Pick<typeof SentryNode, "init" | "logger" | "captureException" | "captureMessage" | "flush" | "onUnhandledRejectionIntegration">;
@@ -45,7 +45,20 @@ export function sentryOptions(dsn: string, sdk: Pick<SentrySdk, "onUnhandledReje
     // The SDK's default "warn" would keep the process running after an unhandled rejection, which
     // Node itself turns into a crash (and a restart by Docker or systemd).
     integrations: [sdk.onUnhandledRejectionIntegration({ mode: "strict" })],
+    // Exceptions reach Sentry with their own messages, also from crashes that skip the log sink; a URL
+    // in one would carry the hub's address and system IDs in its path or query.
+    beforeSend: redactEvent,
+    beforeSendLog: (entry) => ({ ...entry, message: redactUrlsIn(entry.message) }),
   };
+}
+
+/** `beforeSend`: URLs in exception values and the message reduced to redacted paths. */
+export function redactEvent<T extends SentryNode.Event>(event: T): T {
+  for (const exception of event.exception?.values ?? []) {
+    if (exception.value !== undefined) exception.value = redactUrlsIn(exception.value);
+  }
+  if (event.message !== undefined) event.message = redactUrlsIn(event.message);
+  return event;
 }
 
 /**
@@ -66,13 +79,17 @@ export function sentrySink(sdk: SinkSdk, now = Date.now): LogSink {
 
 /** Sends a warning or error as an issue event, unless one of its kind went out within the window. */
 function reportIssue(sdk: SinkSdk, due: (key: string) => boolean, level: "warn" | "error", message: string, text: string, error: unknown): void {
-  // Digits vary between retries ("retrying in 10 s"), not between kinds of failure.
-  const kind = `${level} ${message.replaceAll(/\d+/g, "#")}`;
+  const kind = `${level} ${withoutDigits(message)}`;
   if (error instanceof Error) {
-    if (due(`${kind} ${error.name}: ${error.message}`)) sdk.captureException(error, { level: level === "warn" ? "warning" : "error", extra: { log: message } });
+    if (due(`${kind} ${error.name}: ${withoutDigits(error.message)}`)) sdk.captureException(error, { level: level === "warn" ? "warning" : "error", extra: { log: message } });
   } else if (level === "error" && due(kind)) {
     sdk.captureMessage(text, "error");
   }
+}
+
+/** Digits vary between retries ("retrying in 10 s", "connect ECONNREFUSED 10.0.0.5:8090"), not between kinds of failure. */
+function withoutDigits(text: string): string {
+  return text.replaceAll(/\d+/g, "#");
 }
 
 /** A check that answers true for a key at most once per `ISSUE_THROTTLE_MS`. */
@@ -92,13 +109,19 @@ function throttle(now: () => number): (key: string) => boolean {
 
 /**
  * Turns on error reporting when `SENTRY_DSN` is set. Only then is `@sentry/node` loaded, so without it
- * the bridge opens no connection beyond the hub and its viewers.
+ * the bridge opens no connection beyond the hub and its viewers. A failure to load or initialize the SDK
+ * is logged and the bridge runs on without reporting.
  */
 export async function startSentry(env: NodeJS.ProcessEnv, load: () => Promise<SentrySdk> = () => import("@sentry/node")): Promise<boolean> {
   const dsn = env.SENTRY_DSN?.trim();
   if (!dsn) return false;
-  const sdk = await load();
-  sdk.init(sentryOptions(dsn, sdk));
-  setLogSink(sentrySink(sdk));
-  return true;
+  try {
+    const sdk = await load();
+    sdk.init(sentryOptions(dsn, sdk));
+    setLogSink(sentrySink(sdk));
+    return true;
+  } catch (error) {
+    log("error", "Starting Sentry failed; running without error reporting", error);
+    return false;
+  }
 }

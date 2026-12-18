@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { describeError, flushLogs, log, setLogSink } from "../src/log.js";
+import { describeError, flushLogs, log, redactUrlsIn, setLogSink } from "../src/log.js";
 
 describe("log", () => {
   let stdout: string[];
@@ -112,5 +112,13 @@ describe("describeError", () => {
     expect(describeError(new Error("Not found.", { cause }), { redactUrls: true })).toBe("Not found. ← HTTP 404 /api/collections/systems/records/:id");
     expect(describeError({ status: 400, url: "http://hub/api/collections/system_stats/records?filter=x" }, { redactUrls: true })).toBe("HTTP 400 /api/collections/system_stats/records");
     expect(describeError({ status: 403, url: "http://[" }, { redactUrls: true })).toBe("HTTP 403 [invalid URL]");
+  });
+});
+
+describe("redactUrlsIn", () => {
+  it("replaces each URL in text with its redacted path and leaves the rest", () => {
+    expect(redactUrlsIn("GET https://user:pw@hub:8090/api/collections/systems/records/abc?x=1 and http://other/y failed")).toBe("GET /api/collections/systems/records/:id and /y failed"); // betterleaks:allow -- synthetic URL credentials
+    expect(redactUrlsIn("connect ECONNREFUSED 10.0.0.5:8090")).toBe("connect ECONNREFUSED 10.0.0.5:8090");
+    expect(redactUrlsIn("bad http://[ url")).toBe("bad [invalid URL] url");
   });
 });

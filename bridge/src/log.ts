@@ -40,9 +40,23 @@ export function describeError(error: unknown, options: { redactUrls?: boolean } 
 function describeUrl(href: string, redact: boolean): string {
   const url = URL.parse(href);
   if (!url) return "[invalid URL]";
-  if (redact) return url.pathname.replace(/(\/records\/)[^/]+/g, "$1:id");
+  if (redact) return redactPath(url);
   url.username = url.password = "";
   return url.href;
+}
+
+/** Only the path, with record IDs replaced: no host, credentials or query string. */
+function redactPath(url: URL): string {
+  return url.pathname.replace(/(\/records\/)[^/]+/g, "$1:id");
+}
+
+/** Replaces every http(s) URL in `text` with its redacted path, as `describeError` does with `redactUrls`. */
+export function redactUrlsIn(text: string): string {
+  // Quotes are part of the URL here: PocketBase filters quote their values, as in ?filter=(system='id').
+  return text.replaceAll(/\bhttps?:\/\/[^\s"<>]+/g, (href) => {
+    const url = URL.parse(href);
+    return url ? redactPath(url) : "[invalid URL]";
+  });
 }
 
 export function log(level: Level, message: string, error?: unknown): void {

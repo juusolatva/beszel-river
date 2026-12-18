@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushLogs, log, setLogSink } from "../src/log.js";
-import { ISSUE_THROTTLE_MS, sentryOptions, sentrySink, startSentry, type SentrySdk } from "../src/sentry.js";
+import { ISSUE_THROTTLE_MS, redactEvent, sentryOptions, sentrySink, startSentry, type SentrySdk } from "../src/sentry.js";
 
 function fakeSdk() {
   const integration = { name: "OnUnhandledRejection" };
@@ -42,6 +42,22 @@ describe("sentryOptions", () => {
     expect(options.tracePropagationTargets).toEqual([]);
     expect(options).not.toHaveProperty("tracesSampleRate");
     expect(options).not.toHaveProperty("tracesSampler");
+  });
+
+  it("redacts URLs in exception values, messages and logs before sending", () => {
+    const options = sentryOptions("dsn", fakeSdk());
+    const event = {
+      message: "GET http://hub:8090/api/collections/systems/records/abc123 failed",
+      exception: { values: [{ type: "Error", value: "fetch http://user:pw@hub/api/x?filter=(system='abc123')" }, { type: "Error" }] }, // betterleaks:allow -- synthetic URL credentials
+    };
+    expect(options.beforeSend).toBe(redactEvent);
+    expect(redactEvent(event)).toEqual({
+      message: "GET /api/collections/systems/records/:id failed",
+      exception: { values: [{ type: "Error", value: "fetch /api/x" }, { type: "Error" }] },
+    });
+    expect(redactEvent({})).toEqual({});
+    const entry = { level: "error" as const, message: "Login at https://hub/api/x?token=t failed" };
+    expect(options.beforeSendLog?.(entry)).toEqual({ level: "error", message: "Login at /api/x failed" });
   });
 
   it("keeps Node's crash on an unhandled rejection", () => {
@@ -87,15 +103,18 @@ describe("sentrySink", () => {
     sink.write("error", "Connecting to Beszel failed, retrying in 5 s", new Error("fetch failed"));
     sink.write("error", "Connecting to Beszel failed, retrying in 10 s", new Error("fetch failed"));
     sink.write("error", "Connecting to Beszel failed, retrying in 20 s", new Error("Forbidden."));
+    // Only digits differ, as with a hub at another port.
+    sink.write("error", "Connecting to Beszel failed, retrying in 40 s", new Error("Forbidden: 10.0.0.5:8091"));
+    sink.write("error", "Connecting to Beszel failed, retrying in 60 s", new Error("Forbidden: 10.0.0.6:8092"));
     sink.write("error", "Invalid configuration", undefined);
     sink.write("error", "Invalid configuration", undefined);
-    expect(sdk.captureException).toHaveBeenCalledTimes(2);
+    expect(sdk.captureException).toHaveBeenCalledTimes(3);
     expect(sdk.captureMessage).toHaveBeenCalledTimes(1);
-    expect(sdk.logger.error).toHaveBeenCalledTimes(5);
+    expect(sdk.logger.error).toHaveBeenCalledTimes(7);
     time = ISSUE_THROTTLE_MS;
     sink.write("error", "Connecting to Beszel failed, retrying in 60 s", new Error("fetch failed"));
     sink.write("error", "Invalid configuration", undefined);
-    expect(sdk.captureException).toHaveBeenCalledTimes(3);
+    expect(sdk.captureException).toHaveBeenCalledTimes(4);
     expect(sdk.captureMessage).toHaveBeenCalledTimes(2);
   });
 
@@ -103,13 +122,15 @@ describe("sentrySink", () => {
     const sdk = fakeSdk();
     const sink = sentrySink(sdk, () => 0);
     const fail = (name: string) => sink.write("error", "Connect failed", new Error(`connect ECONNREFUSED ${name}`));
-    for (let i = 0; i < 200; i++) fail(`host-${i}`);
+    // Digits do not tell kinds apart, so the names differ in length.
+    const host = (i: number) => `host-${"x".repeat(i)}`;
+    for (let i = 0; i < 200; i++) fail(host(i));
     expect(sdk.captureException).toHaveBeenCalledTimes(200);
-    // A new kind evicts host-0 only: host-1 stays throttled, host-0 is reported again.
+    // A new kind evicts the first one only: the second stays throttled, the first is reported again.
     fail("new");
-    fail("host-1");
+    fail(host(1));
     expect(sdk.captureException).toHaveBeenCalledTimes(201);
-    fail("host-0");
+    fail(host(0));
     expect(sdk.captureException).toHaveBeenCalledTimes(202);
   });
 
@@ -125,6 +146,39 @@ describe("startSentry", () => {
     const load = vi.fn();
     await expect(startSentry({ SENTRY_DSN: dsn }, load)).resolves.toBe(false);
     expect(load).not.toHaveBeenCalled();
+  });
+
+  it("never evaluates @sentry/node without SENTRY_DSN", async () => {
+    vi.resetModules();
+    const evaluated = vi.fn();
+    vi.doMock("@sentry/node", () => {
+      evaluated();
+      return {};
+    });
+    try {
+      const fresh = await import("../src/sentry.js");
+      await expect(fresh.startSentry({})).resolves.toBe(false);
+      expect(evaluated).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("@sentry/node");
+      vi.resetModules();
+    }
+  });
+
+  it("logs a failed start and keeps the bridge running without reporting", async () => {
+    const stderr: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => stderr.push(String(chunk)) > 0);
+    await expect(startSentry({ SENTRY_DSN: "https://key@example.invalid/1" }, () => Promise.reject(new Error("Cannot find package")))).resolves.toBe(false);
+    expect(stderr.join("")).toContain("ERROR Starting Sentry failed; running without error reporting: Cannot find package");
+    const sdk = fakeSdk();
+    sdk.init.mockImplementation(() => {
+      throw new Error("Invalid Sentry Dsn");
+    });
+    await expect(startSentry({ SENTRY_DSN: "nonsense" }, () => Promise.resolve(asSdk(sdk)))).resolves.toBe(false);
+    expect(stderr.join("")).toContain("Invalid Sentry Dsn");
+    // No sink was installed.
+    await flushLogs();
+    expect(sdk.flush).not.toHaveBeenCalled();
   });
 
   it("initializes the SDK and routes log lines to it when SENTRY_DSN is set", async () => {
