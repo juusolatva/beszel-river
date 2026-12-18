@@ -9,7 +9,7 @@ export type SinkSdk = Pick<SentrySdk, "captureException" | "captureMessage" | "f
 
 /** One issue event per kind of failure in this window; the log lines still go out every time. */
 export const ISSUE_THROTTLE_MS = 15 * 60_000;
-/** Bounds the throttle's memory when failure messages vary (addresses, ports). */
+/** Bounds the throttle's memory when failure messages vary (addresses, ports); the oldest kind goes first. */
 const MAX_THROTTLE_KEYS = 200;
 
 /**
@@ -82,7 +82,9 @@ function throttle(now: () => number): (key: string) => boolean {
     const time = now();
     const last = lastSent.get(key);
     if (last !== undefined && time - last < ISSUE_THROTTLE_MS) return false;
-    if (lastSent.size >= MAX_THROTTLE_KEYS) lastSent.clear();
+    // Re-inserting moves the key to the end, so the first key is always the one sent longest ago.
+    lastSent.delete(key);
+    if (lastSent.size >= MAX_THROTTLE_KEYS) lastSent.delete(lastSent.keys().next().value as string);
     lastSent.set(key, time);
     return true;
   };

@@ -99,13 +99,17 @@ describe("sentrySink", () => {
     expect(sdk.captureMessage).toHaveBeenCalledTimes(2);
   });
 
-  it("forgets old kinds instead of growing without bound", () => {
+  it("forgets only the kind sent longest ago when the table is full", () => {
     const sdk = fakeSdk();
     const sink = sentrySink(sdk, () => 0);
-    for (let i = 0; i < 201; i++) sink.write("error", "Connect failed", new Error(`connect ECONNREFUSED host-${"x".repeat(i)}`));
+    const fail = (name: string) => sink.write("error", "Connect failed", new Error(`connect ECONNREFUSED ${name}`));
+    for (let i = 0; i < 200; i++) fail(`host-${i}`);
+    expect(sdk.captureException).toHaveBeenCalledTimes(200);
+    // A new kind evicts host-0 only: host-1 stays throttled, host-0 is reported again.
+    fail("new");
+    fail("host-1");
     expect(sdk.captureException).toHaveBeenCalledTimes(201);
-    // The first kind was forgotten when the table filled, so it is reported again.
-    sink.write("error", "Connect failed", new Error("connect ECONNREFUSED host-"));
+    fail("host-0");
     expect(sdk.captureException).toHaveBeenCalledTimes(202);
   });
 

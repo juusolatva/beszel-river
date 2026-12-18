@@ -95,6 +95,15 @@ describe("log", () => {
     expect(write).toHaveBeenCalledTimes(2);
     await expect(flushLogs()).resolves.toBeUndefined();
   });
+
+  it("resolves even when the sink's flush fails", async () => {
+    setLogSink({ write: vi.fn(), flush: vi.fn().mockRejectedValue(new Error("network down")) });
+    try {
+      await expect(flushLogs()).resolves.toBeUndefined();
+    } finally {
+      setLogSink(undefined);
+    }
+  });
 });
 
 describe("describeError", () => {

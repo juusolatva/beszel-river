@@ -14,9 +14,10 @@ export function setLogSink(next: LogSink | undefined): void {
   sink = next;
 }
 
-/** Waits for the sink, if any, to send what it has queued; call before `process.exit`. */
+/** Waits for the sink, if any, to send what it has queued; call before `process.exit`. Never rejects. */
 export async function flushLogs(timeoutMs = 2000): Promise<void> {
-  await sink?.flush(timeoutMs);
+  // A failed flush must not keep the process from exiting.
+  await sink?.flush(timeoutMs).catch(() => undefined);
 }
 
 /**
