@@ -3,10 +3,18 @@
 
 # alpine:3.24.4 (2026-12-03): fixes are in Alpine's repositories but in no alpine image yet, and the
 # final image stage has no RUN step to upgrade them (deploy/Dockerfile). Remove these when Dependabot
-# brings a base image with busybox 1.37.0-r32 and openssl 3.5.10-r0.
+# brings a base image with busybox 1.37.0-r35 and openssl 3.5.10-r0.
 
 # busybox httpd information disclosure: the image never runs busybox httpd, only node.
 CVE-2026-140044 exp:2026-12-31
+
+# busybox wget heap overflow on FTP resume (also in ssl_client's package): busybox wget runs only as the
+# HEALTHCHECK, with a fixed plain-HTTP URL on 127.0.0.1 and no resume, never FTP.
+CVE-2026-124747 exp:2026-12-31
+
+# busybox sh denial of service in ifsbreakup(): sh runs only the fixed HEALTHCHECK command, which no
+# outside input reaches.
+CVE-2026-38754 exp:2026-12-31
 
 # OpenSSL QUIC denial of service in libssl3/libcrypto3: node is linked against musl, libstdc++ and
 # libgcc only and uses its own bundled OpenSSL, so nothing in the image loads these libraries; the
