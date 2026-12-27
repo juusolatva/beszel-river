@@ -345,7 +345,7 @@ The bridge rejects hub URLs with unsupported schemes or embedded credentials wit
 
 Optional sound that the river's own state steers, with instruments made the way old trackers made them: short samples, here synthesized from basic waveforms, played at pitch by changing their playback rate. This section specifies the engine and the song framework; the composition and arrangement are the maintainer's, written in the song format below. The first version ships a minimal placeholder song that exercises every feature.
 
-Status: the engine, framework, control and placeholder song are implemented (milestone M9); the device check below is open.
+Status: the engine, framework, control and placeholder song are implemented (milestone M9); the device check below is open. The song that replaces the placeholder is planned in "Composing in synth" (milestone M10).
 
 ### Principles
 
@@ -437,6 +437,80 @@ A song binds sources to targets with an output range and a curve (`linear`, `exp
 - Conditions name a source, a comparison and a threshold (`{ source: "flow", above: 0.6 }`); a note or an arrangement entry whose condition is false does not play.
 - A part can be triggered by an event: `pulseHit` plays the part's next note in its phrase, at the first unscheduled step and panned to that stream's band.
 - `stream` notes are dealt round-robin among live streams in proportion to their spawn weight, so a busier band gets more of them, panned to it.
+
+### Composing in synth
+
+Status: planned (milestone M10), nothing here is implemented. Field names are proposals.
+
+The maintainer composes the song, with its instruments, in [synth](https://github.com/juusolatva/synth), their terminal sequencer and synthesizer (Rust, MIT). An exporter turns the saved song into this page's song format, and a hand-written file adds how the river moves it. The facts about synth below were read from its source at `5fad092` (2026-12-26); check them again when building the exporter.
+
+**The composition stays, the sound moves.** The notes, their order, the arrangement and the tempo are the same on every visit. The river steers how they sound, as it steers the particles: filters, levels and echo move within a range around the composed value, so the piece is recognisable whether the river is calm or busy. The format's other tools (conditional sections, chance, transposition, tempo bindings) remain, but this song does not need them. `pulseHit` accents are the one optional addition to the notes.
+
+A starting point for the bindings, to be tuned by ear:
+
+| Source | Moves | Range around the composed value |
+|---|---|---|
+| `heat` | filter cutoff of the pad and other sustained parts | about an octave down to an octave up |
+| `flow` | gain of the moving parts (arpeggio, melody) | about half to full |
+| `density` | delay send of the melodic parts | dry to clearly wet |
+| `turbulence` | delay feedback | a little below to a little above |
+| `pulse` | cutoff of one bright part | up only |
+| `life` | gain of every part | silent with no live streams, full from three |
+
+#### Engine changes this needs
+
+1. **Relative bindings.** A binding now replaces its target's value, and the last binding on a target wins. So the ranges would repeat values from the composition and go stale on the next export, and `life` could not fade a part whose gain `flow` moves. Add an optional `relative: true`: the range is then a factor on the target's current value, so relative bindings follow the exported value and stack. `{ source: "heat", target: { part: "pad", param: "cutoff" }, range: [0.5, 2], curve: "exp", relative: true }` moves the cutoff an octave either way. Rules: a target starts at the song's own value; bindings apply in the order of the `bindings` array, an absolute one replacing the value and a relative one multiplying it; the result is clamped once, after the last. `validateSong` rejects an absolute binding after a relative one on the same target, since it would silently discard it. A composed gain needs headroom below 1 to be raised.
+2. **The moving filter on the part's bus.** An instrument's own filter is rendered into its sample once, so the bus filter can darken a sound but never open it past the composed cutoff. For a low-pass without a filter envelope, the exporter therefore leaves the filter out of the instrument and sets the part's `cutoff` to the composed one. That needs an optional `resonance` on `Part` (`BiquadFilterNode.Q` is in dB for a low-pass, so convert from the Q used here). A filter with an envelope stays in the instrument, and the bus can then only darken it. A part whose notes use several instruments shares one bus filter, but an exported part has only one.
+3. **Exponential envelopes.** synth's envelope stages approach their targets exponentially, the ones here are linear, so a pluck with the same times sounds different. Add an optional exponential curve to `Envelope`; the default stays linear. It follows synth's `Adsr`, whose stages aim slightly past their end, so each ends exactly on time and at its level, with no infinite tail: the attack aims at 1.2 and ends at 1; the decay aims 0.001 below the sustain level and ends within 0.0001 of it, then holds exactly the sustain (0 when that is 0); the release aims at −0.0001 and ends at 0.0001 (−80 dB), then is 0. The release of a looped note, which the engine fades, needs the same shape.
+
+None of these adds audio nodes or per-frame work, and songs without the new fields render and play as before.
+
+#### The exporter
+
+A small command-line crate in the synth repository, which depends only on its `project` crate (song model, loading and validation, no audio), so the page's repository needs no Rust and no RON parser:
+
+- Input: a saved `*.song.ron`. Output: a TypeScript module exporting a complete `Song`, with a header comment naming the source file and marking it as generated. The same input gives the same bytes, so a re-export shows as a readable diff.
+- It **reports everything it drops or approximates**, naming the track or patch, and has a strict mode that fails instead. Nothing disappears silently.
+
+| synth | Song format here |
+|---|---|
+| Pattern notes (960 ticks per quarter) | Steps: the smallest grid of at most 16 steps per beat on which every note starts on a step. Notes off that grid are moved to the nearest step and reported. |
+| MIDI pitch, velocity 1–127 | Note name, velocity 0..1. Names are absolute, which is right for a fixed composition; scale degrees would need a key, which synth does not store. |
+| Clips on tracks | Sections cut at the bars where any clip starts or ends, one phrase per track in each; identical phrases and sections are written once. |
+| Loop region | `loopFrom` at the section where the loop starts; the song ends where the loop ends. |
+| Track gain, pan and mute; a send to a return with a delay | Part gain (scaled together so the loudest is at most 1), pan, delay send; the song's one delay. |
+| Oscillators (sine, triangle, saw, square), noise | Layers. Semitones and cents both become `detune`; unison becomes several detuned layers, without its stereo spread. |
+| Filter resonance `r` | `Q = 1 / (2 − 2r)` with `r` clamped to 0..0.98 as synth does (so the divisor is never 0), then at most 20, the limit here: both filters use the same state-variable form. synth's band-pass is normalized to unity gain and the one here is not, so its level needs a correction. Notch, drive and key tracking have no equivalent. |
+| Pitch envelope, time to −60 dB | Time constant: that time divided by `ln(1000)` ≈ 6.91. |
+| Sample length, loop and base note (not in synth) | Chosen per instrument from its envelopes and the notes it plays, with `highBase` for a wide range, within the limits above (20 s each, 120 s in all). Loops of detuned layers: see below. |
+
+**Loops of detuned layers.** Detuned layers beat against each other (±7 cents at D3 beats every 0.84 s), and a loop that cuts a beat short repeats a jump in level that the 20 ms crossfade does not hide. The exporter therefore picks a loop of several seconds and rounds each layer's detune so that every layer completes a whole number of cycles in it; the loop then closes exactly and the beating continues through it. The rounding shifts a layer by at most 0.7 cents at D3 with an 8 s loop, and by more for lower notes or shorter loops, so low instruments need longer loops. A shift above 1 cent is reported. Noise has no period and relies on the crossfade. A long one-shot is no substitute for a sustained part, since it ends after at most 20 s, sooner when pitched up.
+
+No equivalent, so reported: LFOs, mod slots, the mod envelope, automation lanes, swing, tempo changes, drum kits (until a song needs them), and every insert and return effect except one delay (reverb, chorus, phaser, tremolo, drive, cabinet, compressor, EQ).
+
+For composing, that means plain patches without LFOs or effects other than one delay, one tempo and no swing. Slow movement, which an LFO gives a pad in synth, comes from the river here.
+
+#### Files
+
+- `frontend/src/audio/songs/<name>.synth.ts`: generated, never edited by hand.
+- `frontend/src/audio/songs/<name>.ts`: hand-written. It imports the generated song and adds the bindings, any `pulseHit` part and per-part changes, so a re-export never overwrites them. `live.ts` plays this one.
+- The `*.song.ron` source stays in the synth repository's `songs/`, public like this one.
+
+#### If the recipes lose too much
+
+Judge this by ear after the first real export, comparing the page with synth's own WAV export. If a sound the song depends on does not survive as a recipe, the next step is to **ship that instrument as a short rendered sample** from synth, played by the same voices, with the notes, bindings and bus filters unchanged. It keeps LFOs and effects inside the sample, but adds a download and a decoder path, and changes the rule that instruments are synthesized on the page, so it is a separate decision with a size limit.
+
+Not planned: playing whole rendered tracks and filtering them. Decoded audio is about 23 MB per stereo minute at 48 kHz for each track, too much for phones with several tracks, and synth has no per-track export.
+
+#### Tasks
+
+- [ ] **1. Relative bindings and part resonance** (this repository). Unit tests for stacking, order, clamping and validation (including an absolute binding after a relative one); the real-audio check still passes.
+- [ ] **2. Exponential envelopes** (this repository). Unit tests against synth's curve at a few times, including the end of each stage and a sustain of 0; existing recipes render byte-identical samples.
+- [ ] **3. The exporter** (synth repository). Tests on small songs for every row of the table, for whole cycles of every layer in a loop, for each reported loss and for identical output on a second run.
+- [ ] **4. A trial export** of a short test song, before the real composition depends on the mapping. `validateSong` accepts it, and the maintainer compares it with synth's WAV export and decides on "If the recipes lose too much".
+- [ ] **5. The song.** The maintainer composes it and tunes the bindings, listening with `?demo` and against a real hub. It replaces the placeholder on the page; the placeholder stays as the test song, since it exercises every feature.
+
+Tasks 1–3 are independent. Composing can start at any time within the limits above.
 
 ### Code layout
 
@@ -939,6 +1013,12 @@ Commands and steps are in README, "Deployment".
     - the unit tests and the real-audio check pass;
     - the main chunk grew by at most 1 kB gzipped;
     - the X280 runs show the CPU cost with sound on and the maintainer accepts how it sounds and runs on the X280 and the phone.
+- [ ] **M10 – The composed song.** The maintainer's song, composed in [synth](https://github.com/juusolatva/synth), exported to the song format and moved by the river ("Composing in synth").
+  - Done when:
+    - tasks 1–5 there are ticked, and the page plays the composed song instead of the placeholder;
+    - re-exporting the unchanged song gives the same file, and a re-export leaves the hand-written bindings alone;
+    - under `?demo`, the notes and arrangement stay the same while the river's changes are clearly heard, and an offline river fades to silence;
+    - the maintainer accepts how it sounds and runs on the X280 and the phone.
 
 ## Risks
 
@@ -950,5 +1030,5 @@ Commands and steps are in README, "Deployment".
 | 1 s polling load on agents. | Subscribe only while viewers are connected. |
 | Public `/stream` abuse. | The nginx configs' `limit_conn` per IPv4 address or IPv6 `/64` (Caddy has none built in); the bridge's global cap of 500 streams; payload is tiny; one upstream subscription regardless of viewers. |
 | A tampered published image. | Built only by the `publish` job from a commit that passed CI, with signed build provenance and an SBOM (`gh attestation verify`); `compose.yml` can still build from a checkout. |
-| Sound adds load or drops out on low-end devices. | Synthesis once at start, native nodes, a 32-voice cap, scheduling 0.5 s ahead of the main thread, a suspended context when muted or hidden; measured on the X280 before M9 is ticked. |
+| Sound adds load or drops out on low-end devices. | Synthesis once at start, native nodes, a 32-voice cap, scheduling 0.3 s ahead of the main thread, a suspended context when muted or hidden; measured on the X280 before M9 is ticked. |
 | Recipe leaks via frontend code. | Mixing happens in the bridge; the frontend only knows channel → visual. |
