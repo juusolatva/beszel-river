@@ -1028,5 +1028,5 @@ Commands and steps are in README, "Deployment".
 | 1 s polling load on agents. | Subscribe only while viewers are connected. |
 | Public `/stream` abuse. | The nginx configs' `limit_conn` per IPv4 address or IPv6 `/64` (Caddy has none built in); the bridge's global cap of 500 streams; payload is tiny; one upstream subscription regardless of viewers. |
 | A tampered published image. | Built only by the `publish` job from a commit that passed CI, with signed build provenance and an SBOM (`gh attestation verify`); `compose.yml` can still build from a checkout. |
-| Sound adds load or drops out on low-end devices. | Synthesis once at start, native nodes, a 32-voice cap, scheduling 0.5 s ahead of the main thread, a suspended context when muted or hidden; measured on the X280 before M9 is ticked. |
+| Sound adds load or drops out on low-end devices. | Synthesis once at start, native nodes, a 32-voice cap, scheduling 0.3 s ahead of the main thread, a suspended context when muted or hidden; measured on the X280 before M9 is ticked. |
 | Recipe leaks via frontend code. | Mixing happens in the bridge; the frontend only knows channel → visual. |
