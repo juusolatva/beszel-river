@@ -17,7 +17,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Scheduled runs get their own group: GitHub keeps one waiting run per group, so in main's group a
+  # scheduled run would cancel a waiting push, which publishes edge and a scheduled run does not.
+  group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
