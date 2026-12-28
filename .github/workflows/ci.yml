@@ -6,6 +6,10 @@ on:
     # Release tags: the publish job builds and pushes the image for them.
     tags: ["v*"]
   pull_request:
+  # Weekly on main, so new Node patch releases, runner images and the pinned test images are checked
+  # between pushes. A scheduled run neither scans with SonarQube nor publishes.
+  schedule:
+    - cron: '30 4 * * 1'
   # A manual run on main rebuilds and publishes edge (for example after changing the publish job).
   workflow_dispatch:
 
@@ -13,7 +17,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Scheduled runs get their own group: GitHub keeps one waiting run per group, so in main's group a
+  # scheduled run would cancel a waiting push, which publishes edge and a scheduled run does not.
+  group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
