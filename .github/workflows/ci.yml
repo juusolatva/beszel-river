@@ -6,6 +6,10 @@ on:
     # Release tags: the publish job builds and pushes the image for them.
     tags: ["v*"]
   pull_request:
+  # Weekly on main, so new Node patch releases, runner images and the pinned test images are checked
+  # between pushes. A scheduled run neither scans with SonarQube nor publishes.
+  schedule:
+    - cron: '30 4 * * 1'
   # A manual run on main rebuilds and publishes edge (for example after changing the publish job).
   workflow_dispatch:
 
