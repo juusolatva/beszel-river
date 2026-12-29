@@ -4,7 +4,7 @@
 # Caddy gets and renews the certificate itself and redirects HTTP to HTTPS. If RIVER_PORT in .env
 # moved the container's port, change 8787 below to match.
 #
-# Caddy has no per-client limit on open connections, so let the container count streams per viewer: set
+# Caddy has no per-client limit on open connections, so let the container count streams per viewer: keep
 # MAX_STREAMS_PER_CLIENT=8 and TRUST_FORWARDED_FOR=true in its .env, as in .env.example. Caddy replaces
 # any X-Forwarded-For a viewer sends with the address it sees, which the container then counts by. Rate
 # limiting (such as the caddy-ratelimit plugin) only slows opening streams and does not replace this.
