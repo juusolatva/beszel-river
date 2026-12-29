@@ -272,7 +272,7 @@ node frontend/test/page-run.mjs --summarize chrome-gpu.json
 
 ### Sound
 
-The page has optional ambient sound, designed in `docs/PLAN.md` ("Ambient sound"). Every visit starts silent. The speaker button in the bottom-right corner loads the sound engine (a separate chunk, about 8 kB gzipped) on its first press, then mutes and unmutes; a volume slider shows while sound is on, and the volume is kept in `localStorage` as `river.volume`. A muted page or a hidden tab suspends the audio context. The sound follows only what the river shows.
+The page has optional ambient sound, designed in `docs/PLAN.md` ("Ambient sound"). It is hidden unless the page is opened with `?sound`, until the composed song replaces the placeholder. Every visit starts silent. The speaker button in the bottom-right corner loads the sound engine (a separate chunk, about 8 kB gzipped) on its first press, then mutes and unmutes; a volume slider shows while sound is on, and the volume is kept in `localStorage` as `river.volume`. A muted page or a hidden tab suspends the audio context. The sound follows only what the river shows.
 
 The music is a song module in `frontend/src/audio/songs/`. Its instruments are samples synthesized from sine, triangle, saw, square and noise waves with filters and envelopes, played at pitch by playback rate, as old trackers did; its parts, phrases and arrangement are typed data, and bindings let the river's flow, density, turbulence, heat, pulses and per-core lanes steer tempo, levels, filters, the echo and note choices. `frontend/src/audio/song.ts` documents every field, and `npm test` validates every song (`test/song.test.ts`), including the limits that keep one from freezing the page (tempo, sample lengths, pitch range). The shipped song is a placeholder that exercises each feature.
 
@@ -308,7 +308,7 @@ The page reads frames from `stream` next to itself (`/stream` at the site root).
 | `?seed=N` | Fixed random seed, for repeatable looks: on the GPU path on the same device and driver only, since GPUs differ in `cos()` and `log()` precision; with `?cpu` everywhere. |
 | `?scale=N` | Draws the river at a fraction of the usual resolution, 0.25–1 (default 1); the browser scales the canvas up, so it looks softer but the same size. For checking whether drawing is what limits a device: if lower values stop stutter, the GPU's drawing is the bottleneck. `?debug` shows the canvas size. |
 | `?cpu` | Simulates the particles on the CPU. By default the page simulates and draws them on the GPU (WebGL2 transform feedback) where WebGL2 is hardware-accelerated, after a startup self-check of the driver's integer work, and on the CPU on a software renderer (SwiftShader, llvmpipe, WARP) or when the GPU path cannot be set up or fails the check (console warning; `?debug` shows which path runs and why). Either way the particle limit thins out on slow devices; the GPU's live count is read back only after a drop, or throughout with `?debug`, since each readback waits for the browser's GPU process. |
-| `?nosound` | Hides the sound button, for kiosks and embeds. Without it, a speaker button sits in the bottom-right corner; the page is silent until it is pressed. |
+| `?sound` | Shows the sound button, a speaker in the bottom-right corner; the page is silent until it is pressed. Hidden by default while the song is a placeholder. |
 | `?gpu` | No effect; kept so links from before the GPU became the default keep working. |
 
 Visual tunables (speeds, colours, trail length, easing) are in `frontend/src/config.ts` (`LOOK`).

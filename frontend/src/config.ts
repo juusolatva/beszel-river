@@ -116,7 +116,7 @@ export interface Config {
    * whether drawing is what limits a device; particles keep their size on screen.
    */
   scale: number;
-  /** Whether the sound control is shown; `?nosound` hides it, for kiosks and embeds. */
+  /** Whether the sound control is shown: only with `?sound`, until the composed song replaces the placeholder. */
   sound: boolean;
 }
 
@@ -144,6 +144,6 @@ export function readConfig(search: string, matches: (mediaQuery: string) => bool
     debug: params.has("debug"),
     cpu: params.has("cpu"),
     scale: Number.isFinite(scale) ? Math.min(1, Math.max(0.25, scale)) : 1,
-    sound: !params.has("nosound"),
+    sound: params.has("sound"),
   };
 }
