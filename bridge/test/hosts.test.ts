@@ -326,6 +326,15 @@ describe("HostTable realtime", () => {
     expect(flowOf(table)).toBeCloseTo(0.7 * Math.exp(-60 / mix.channels.flow.tau), 3);
   });
 
+  it("keeps using minute records while realtime samples cannot be processed", () => {
+    const table = new HostTable(salt, mix);
+    table.upsertSystem(system("a", "up", null));
+    const malformed = JSON.parse('{"cpu":100,"cpus":[{"toString":null}]}');
+    expect(() => table.addRealtime("a", malformed, t0)).toThrow(TypeError);
+    expect(table.addStats(stats("a", "2026-10-22 12:00:00.000Z", 100), t0 + 1)).toBe(true);
+    expect(flowOf(table)).toBe(0.7);
+  });
+
   it("smooths realtime samples over the time between them", () => {
     const table = new HostTable(salt, mix);
     table.upsertSystem(system("a", "up", null));

@@ -166,8 +166,9 @@ export class HostTable {
     if (!host || host.status === "paused") return false;
     const live = this.realtimeLive(host, now);
     const dt = live ? (now - (host.realtimeAt as number)) / 1000 : FIRST_REALTIME_DT;
-    host.realtimeAt = now;
     this.mixSample(host, sampleFromStats(stats), live && host.fromRealtime ? host.sample : null, { kind: "realtime", dt, now });
+    // Only once mixed: a sample that throws must not count as live and hold back the minute records.
+    host.realtimeAt = now;
     return true;
   }
 
