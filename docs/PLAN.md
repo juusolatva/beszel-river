@@ -203,7 +203,7 @@ The optional `pulseScatter` entry (`jitter`, `rate`, `max`, `window`; defaults 5
 
 ### Pipeline
 
-1. **Ingest:** the adapter turns Beszel records into one sample per host: CPU %, memory %, net tx/rx, disk read/write, load per thread, peaks, temperature, per-core usage, status.
+1. **Ingest:** the adapter turns Beszel records into one sample per host: CPU %, memory %, net tx/rx, disk read/write, load per thread, peaks, temperature, per-core usage, status. At most 1,024 cores and 1,024 temperature sensors are read per sample (`MAX_READINGS`), and per-core usage that is not an array counts as missing. A stats record or realtime sample that still cannot be processed is logged and skipped, so malformed hub data cannot stop the bridge.
    - Realtime samples are mixed with the time since the previous realtime sample as `dt`. Changes are only taken between two realtime samples or between two `1m` records, never across: a step from a minute's average to a 1 s value is not a change.
    - Only `1m` records go into the 24 h baseline: one realtime sample per second would push the day of minute averages out in 24 minutes.
 2. **Normalize** each feature to 0..1:

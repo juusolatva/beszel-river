@@ -21,6 +21,8 @@ export class RealtimeSource {
   private readonly subscriptions = new Map<string, Promise<UnsubscribeFunc | null>>();
   /** Refused systems and when they were last tried, ms. */
   private readonly refused = new Map<string, number>();
+  /** Systems whose last sample could not be processed, so that one a second does not fill the log. */
+  private readonly failing = new Set<string>();
   /**
    * Subscription changes run one at a time. The SDK sends all topics of a connection with every change
    * and the hub refuses the whole set if one target is refused, so only this tells which one it was.
@@ -39,6 +41,7 @@ export class RealtimeSource {
     for (const [systemId, pending] of this.subscriptions) {
       if (wanted.has(systemId)) continue;
       this.subscriptions.delete(systemId);
+      this.failing.delete(systemId);
       void this.enqueue(async () => (await pending)?.()).catch((error: unknown) => log("warn", "Realtime unsubscribe failed", error));
     }
     for (const systemId of wanted) {
@@ -55,6 +58,17 @@ export class RealtimeSource {
     else if (before > 0 && after === 0) log("info", "Realtime metrics off");
   }
 
+  /** Passes one sample on, skipping it if the pipeline throws: uncaught in the SDK's callback, that would end the process. */
+  private deliver(systemId: string, data: RealtimeData): void {
+    try {
+      if (data.stats) this.onStats(systemId, data.stats);
+      this.failing.delete(systemId);
+    } catch (error) {
+      if (!this.failing.has(systemId)) log("warn", "Skipping realtime samples that could not be processed", error);
+      this.failing.add(systemId);
+    }
+  }
+
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.queue.then(task);
     this.queue = run.catch(() => undefined);
@@ -65,9 +79,7 @@ export class RealtimeSource {
     try {
       const unsubscribe = await this.pb.realtime.subscribe(
         TOPIC,
-        (data: RealtimeData) => {
-          if (data.stats) this.onStats(systemId, data.stats);
-        },
+        (data: RealtimeData) => this.deliver(systemId, data),
         { query: { system: systemId } },
       );
       this.refused.delete(systemId);

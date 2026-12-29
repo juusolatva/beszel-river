@@ -19,16 +19,27 @@ export interface Sample {
   cores: number[] | null;
 }
 
+/**
+ * Cores and temperature sensors read per sample; the rest are ignored. Far above any real host: it only
+ * bounds the work an oversized record from a compromised agent or hub can cause on the event loop.
+ */
+export const MAX_READINGS = 1024;
+
+/** The highest temperature, or null without one: agents report 0 for sensors they cannot read. */
+function hottest(temperatures: SystemStats["t"]): number | null {
+  let max = 0;
+  let sensors = 0;
+  for (const name in temperatures) {
+    if (++sensors > MAX_READINGS) break;
+    if (temperatures[name] > max) max = temperatures[name];
+  }
+  return max > 0 ? max : null;
+}
+
 export function sampleFromStats(s: SystemStats): Sample {
   const cpu = s.cpu ?? 0;
   const tx = s.b?.[0] ?? (s.ns ?? 0) * MB;
   const rx = s.b?.[1] ?? (s.nr ?? 0) * MB;
-  // Agents report 0 for sensors they cannot read. A loop, not Math.max(...temps): spreading a large
-  // sensor map would exceed the engine's argument limit and throw.
-  let tempMax: number | null = null;
-  for (const t of Object.values(s.t ?? {})) {
-    if (t > 0 && (tempMax === null || t > tempMax)) tempMax = t;
-  }
   return {
     cpu,
     cpuPeak: s.cpum ?? cpu,
@@ -40,8 +51,9 @@ export function sampleFromStats(s: SystemStats): Sample {
     diskRead: s.dio?.[0] ?? (s.dr ?? 0) * MB,
     diskWrite: s.dio?.[1] ?? (s.dw ?? 0) * MB,
     load1: s.la?.[0] ?? 0,
-    tempMax,
-    cores: s.cpus && s.cpus.length > 0 ? s.cpus : null,
+    tempMax: hottest(s.t),
+    // The type is only a cast of the hub's JSON: anything but an array would throw in coreProfile.
+    cores: Array.isArray(s.cpus) && s.cpus.length > 0 ? s.cpus.slice(0, MAX_READINGS) : null,
   };
 }
 
