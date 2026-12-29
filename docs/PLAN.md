@@ -356,10 +356,10 @@ Status: the engine, framework, control and placeholder song are implemented (mil
 
 ### Controls
 
-- A small speaker button in the bottom-right corner, always present: a `<button>` with `aria-label="Sound"` and `aria-pressed`, keyboard operable, with a visible focus ring and an icon of at least 3:1 contrast against the black page (WCAG 1.4.11).
+- A small speaker button in the bottom-right corner, present for the whole visit when shown (see `?sound` below): a `<button>` with `aria-label="Sound"` and `aria-pressed`, keyboard operable, with a visible focus ring and an icon of at least 3:1 contrast against the black page (WCAG 1.4.11).
 - When sound is on, a volume slider shows next to it: an `<input type="range">` (0–100, `aria-label="Volume"`), with a perceptual curve (gain = (v/100)²). The button then mutes and unmutes; muting ramps the gain to zero and then suspends the context, so a muted page costs no audio processing.
 - The volume, not the on state, is kept in `localStorage` (`river.volume`).
-- `?nosound` hides the control entirely, for kiosks and embeds.
+- `?sound` shows the control; without it the page has no control and no sound. Opt-in so that releases do not put the placeholder song on public pages; showing it by default is part of M10, with `?nosound` to hide it for kiosks and embeds.
 - A hidden tab ramps down and suspends the context, as the `EventSource` closes then; showing it resumes. If the browser refuses to resume without a new gesture, the button shows sound as off, and the next press starts it again.
 - Without WebGL2 the page shows its note, no control and no sound: the sound needs the river's state to follow.
 
@@ -535,7 +535,7 @@ The DSP and sequencing logic are pure functions with tests in Node; only the eng
   - Sequencer: seeded event lists, conditions, chance, order-list branching, tempo changes, scale degrees and transposition.
   - Modulation: weighting, `pulseHit` firing once per rise, offline.
   - Engine against a fake `AudioContext` (like `fake-gl.ts`): scheduling ahead, the voice cap, glides, suspend when hidden or muted.
-  - Control against stubbed DOM: ARIA state, volume curve, `?nosound`.
+  - Control against stubbed DOM: ARIA state, volume curve; `?sound` in the config tests.
   - The coverage thresholds apply to `src/audio/` as to the rest.
 - **Real-audio check** in `browser-checks.mjs`: the engine builds its graph on an `OfflineAudioContext`, schedules 20 s of the placeholder song with `scheduleUntil(20)` and fixed modulation before rendering, then renders. It checks the output is not silent, has no NaN, and peaks below 1 after the limiter; that `pulseHit` adds energy near its step; that muting during playback leaves silence, and that stealing voices at the cap does not click (the largest second difference stays that of the cap's worth of notes; with the fade removed it is 30 times larger).
 - **Bundle:** the main chunk grows by at most 1 kB gzipped; the audio chunk loads only after the press (checked in the built page with the network log). Measured: 24 239 B against 23 382 B on `main` (+857 B, with the icon built by DOM calls rather than parsed markup); the `live` chunk is 8.2 kB gzipped. Headless Chrome against the bridge with its security headers fetched `live-*.js` only after the press, created no `AudioContext` before it, ran the context with `latencyHint: "playback"`, suspended it on mute and resumed it on unmute, with no CSP errors.
@@ -1008,14 +1008,14 @@ Commands and steps are in README, "Deployment".
 
 - [ ] **M9 – Ambient sound.** The engine and song framework in "Ambient sound", with the placeholder song; the composition is the maintainer's.
   - Done when:
-    - the page loads silent and downloads no audio code until the button is pressed;
+    - the page loads silent and downloads no audio code until the button (shown with `?sound`) is pressed;
     - the placeholder song plays and follows `?demo` channel changes, an offline river and `pulseHit` events;
     - the unit tests and the real-audio check pass;
     - the main chunk grew by at most 1 kB gzipped;
     - the X280 runs show the CPU cost with sound on and the maintainer accepts how it sounds and runs on the X280 and the phone.
 - [ ] **M10 – The composed song.** The maintainer's song, composed in [synth](https://github.com/juusolatva/synth), exported to the song format and moved by the river ("Composing in synth").
   - Done when:
-    - tasks 1–5 there are ticked, and the page plays the composed song instead of the placeholder;
+    - tasks 1–5 there are ticked, and the page plays the composed song instead of the placeholder and shows the sound button without `?sound`;
     - re-exporting the unchanged song gives the same file, and a re-export leaves the hand-written bindings alone;
     - under `?demo`, the notes and arrangement stay the same while the river's changes are clearly heard, and an offline river fades to silence;
     - the maintainer accepts how it sounds and runs on the X280 and the phone.

@@ -16,14 +16,14 @@ describe("readConfig", () => {
       debug: false,
       cpu: false,
       scale: 1,
-      sound: true,
+      sound: false,
     });
     expect(config.seed).toBeGreaterThanOrEqual(0);
     expect(config.seed).toBeLessThanOrEqual(2 ** 31);
   });
 
-  it("hides the sound control with ?nosound", () => {
-    expect(readConfig("?nosound", noMedia).sound).toBe(false);
+  it("shows the sound control only with ?sound", () => {
+    expect(readConfig("", noMedia).sound).toBe(false);
     expect(readConfig("?sound", noMedia).sound).toBe(true);
   });
 
@@ -50,7 +50,7 @@ describe("readConfig", () => {
   });
 
   it("parses flags, clamps integer parameters, and ignores non-numbers", () => {
-    expect(readConfig("?demo&debug&cpu&particles=50000&streams=10&interval=5000&seed=123&scale=0.5", noMedia)).toEqual({
+    expect(readConfig("?demo&debug&cpu&particles=50000&streams=10&interval=5000&seed=123&scale=0.5&sound", noMedia)).toEqual({
       particles: 10000,
       particlesFixed: true,
       motion: 1,
