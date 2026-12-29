@@ -262,7 +262,8 @@ jobs:
               major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
               version=${REF_NAME#v}
               # The moving tags follow the newest release: a patch for an older line does not move them back.
-              newest() { git tag -l "$1" | grep -E "^v${semver}\$" | sort -V | tail -n 1; }
+              # Only tags on main count: one on an unmerged branch is never published, so it must not hold them.
+              newest() { git tag --merged origin/main -l "$1" | grep -E "^v${semver}\$" | sort -V | tail -n 1; }
               tags=$IMAGE:$version
               [ "$(newest "v$major.$minor.*")" != "$REF_NAME" ] || tags+=",$IMAGE:$major.$minor"
               [ "$(newest "v$major.*")" != "$REF_NAME" ] || tags+=",$IMAGE:$major"

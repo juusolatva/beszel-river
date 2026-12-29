@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Baseline, clamp01, computeFeatures, coreProfile, FILAMENTS, logRatio, percentile, sampleFromInfo, sampleFromStats, SortedWindow } from "../src/pipeline/features.js";
+import { Baseline, clamp01, computeFeatures, coreProfile, FILAMENTS, logRatio, MAX_READINGS, percentile, sampleFromInfo, sampleFromStats, SortedWindow } from "../src/pipeline/features.js";
 
 const MB = 1024 * 1024;
 
@@ -30,10 +30,23 @@ describe("sampleFromStats", () => {
     expect(sampleFromStats({ t: { a: 0, b: 42 } }).tempMax).toBe(42);
   });
 
-  it("finds the hottest of more sensors than a function call can take as arguments", () => {
+  it("reads at most MAX_READINGS sensors", () => {
     const t = Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [`s${i}`, 20 + (i % 50)]));
-    t.s123 = 99;
-    expect(sampleFromStats({ t }).tempMax).toBe(99);
+    t[`s${MAX_READINGS - 1}`] = 98;
+    t[`s${MAX_READINGS}`] = 99;
+    expect(sampleFromStats({ t }).tempMax).toBe(98);
+  });
+
+  it("reads at most MAX_READINGS cores", () => {
+    const cpus = Array.from({ length: MAX_READINGS + 1 }, (_, i) => i);
+    expect(sampleFromStats({ cpus }).cores).toEqual(cpus.slice(0, MAX_READINGS));
+    expect(sampleFromStats({ cpus: cpus.slice(1) }).cores).toEqual(cpus.slice(1));
+  });
+
+  it.each(['{"length":1}', '"abc"', "5", "null"])("treats per-core usage that is not an array as missing: %s", (cpus) => {
+    const sample = sampleFromStats(JSON.parse(`{"cpus":${cpus}}`));
+    expect(sample.cores).toBeNull();
+    expect(coreProfile(sample.cores)).toBeNull();
   });
 });
 
