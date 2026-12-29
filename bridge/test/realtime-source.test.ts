@@ -55,6 +55,7 @@ describe("RealtimeSource", () => {
     const warnings = () => vi.mocked(log).mock.calls.filter(([level]) => level === "warn").length;
 
     callback?.({ stats: { cpu: -1 } });
+    callback?.({}); // no sample, so no sign of recovery
     callback?.({ stats: { cpu: -1 } });
     expect(log).toHaveBeenCalledWith("warn", "Skipping realtime samples that could not be processed", expect.any(TypeError));
     expect(warnings()).toBe(1);

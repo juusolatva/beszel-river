@@ -61,7 +61,8 @@ export class RealtimeSource {
   /** Passes one sample on, skipping it if the pipeline throws: uncaught in the SDK's callback, that would end the process. */
   private deliver(systemId: string, data: RealtimeData): void {
     try {
-      if (data.stats) this.onStats(systemId, data.stats);
+      if (!data.stats) return;
+      this.onStats(systemId, data.stats);
       this.failing.delete(systemId);
     } catch (error) {
       if (!this.failing.has(systemId)) log("warn", "Skipping realtime samples that could not be processed", error);
