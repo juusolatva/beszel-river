@@ -9,7 +9,7 @@ image index lists. Deleted, once older than MIN_AGE: everything else, which is
   `gh attestation verify` reads by default.
 
 Environment: GITHUB_TOKEN (packages: write, or a token with read:packages for a dry run), OWNER,
-PACKAGE, DRY_RUN ("true" lists what would go without deleting).
+PACKAGE, DRY_RUN ("true" lists what would go without deleting). Needs Python 3.11 or later.
 
 Anything unexpected (a failed request, a version without tag metadata, an index without manifests)
 raises instead of being read as "no tags" or "no children": either would delete a live manifest.
@@ -22,7 +22,7 @@ import re
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 API = "https://api.github.com"
@@ -87,7 +87,7 @@ def plan(versions, children_of, now):
         v
         for v in versions
         if v["name"] not in keep
-        and now - datetime.fromisoformat(v["created_at"].replace("Z", "+00:00")) >= MIN_AGE
+        and now - datetime.fromisoformat(v["created_at"]) >= MIN_AGE
     ]
     return [v for v in versions if v["name"] in keep], delete
 
@@ -97,7 +97,7 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "true") != "false"
     versions = list_versions(owner, package, token)
     reg = registry_token(owner, package, token)
-    keep, delete = plan(versions, lambda d: children(owner, package, reg, d), datetime.now(timezone.utc))
+    keep, delete = plan(versions, lambda d: children(owner, package, reg, d), datetime.now(UTC))
     print(f"{len(versions)} versions: keeping {len(keep)}, deleting {len(delete)}" + (" (dry run)" if dry_run else ""))
     for v in delete:
         tags = ",".join(v["metadata"]["container"]["tags"]) or "untagged"

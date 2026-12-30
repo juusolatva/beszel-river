@@ -56,6 +56,7 @@ Without Docker, nginx serves the static frontend itself and proxies only `/strea
 .github/workflows/image-scan.yml weekly Trivy scan of the published images into code scanning
 .github/scripts/ghcr_cleanup.py  its script, tested by test_ghcr_cleanup.py
 .github/dependabot.yml           monthly updates for the pinned actions and Docker images
+.codacy.yml                   Codacy settings (excluded files)
 sonar-project.properties      SonarQube Cloud project settings
 .dockerignore                 keeps secrets and build output out of the image build context
 AGENTS.md                     instructions for coding agents

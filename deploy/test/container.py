@@ -39,7 +39,7 @@ COMPOSE_ENV = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_
 
 
 def run(*args, cwd=None, check=True):
-    result = subprocess.run(args, cwd=cwd, env=COMPOSE_ENV, text=True, capture_output=True)
+    result = subprocess.run(args, cwd=cwd, env=COMPOSE_ENV, check=False, text=True, capture_output=True)
     if check and result.returncode != 0:
         raise RuntimeError(f"{' '.join(args)} failed ({result.returncode}):\n{result.stdout}{result.stderr}")
     return result.stdout.strip()
@@ -135,7 +135,7 @@ def smoke():
         assert snapshot(port)["streams"] == []
         # busybox wget exits non-zero on 503 and prints the status line with -S.
         health = subprocess.run(["docker", "exec", name, "wget", "-S", "-O", "-", "http://127.0.0.1:8788/healthz"],
-                                text=True, capture_output=True)
+                                check=False, text=True, capture_output=True)
         assert health.returncode != 0 and "HTTP/1.1 503" in health.stderr, health.stderr
         print("ok: without a hub")
     except BaseException:

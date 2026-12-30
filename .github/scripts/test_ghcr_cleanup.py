@@ -1,11 +1,11 @@
 """Tests for the version selection in ghcr_cleanup.py: python3 -m unittest discover -s .github/scripts"""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ghcr_cleanup import MIN_AGE, plan
 
-NOW = datetime(2026, 11, 10, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 10, 12, tzinfo=UTC)
 OLD = NOW - MIN_AGE - timedelta(hours=1)
 
 
