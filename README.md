@@ -31,7 +31,6 @@ Four moments of the live page. Each vertical band is one host; the bands overlap
 | `docs/PLAN.md` | Plan: design, configuration, message format, milestones. |
 | `docs/images/` | Screenshots used in this README. |
 | `.github/` | CI workflows (`ci.yml`, `osv-scanner.yml`, `image-scan.yml`, `ghcr-cleanup.yml`) and Dependabot config for their actions and the pinned Docker images. |
-| `.codacy.yml` | Codacy settings; leaves out the generated `package-lock.json`. |
 | `sonar-project.properties` | SonarQube Cloud project settings; the CI scan needs the `SONAR_TOKEN` secret. |
 | `AGENTS.md` | Conventions and invariants for coding agents (`CLAUDE.md` imports it). |
 
