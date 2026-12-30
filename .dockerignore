@@ -13,4 +13,5 @@
 .github
 docs
 *.log
+.codacy.yml
 sonar-project.properties
