@@ -7,13 +7,23 @@
 # stage has no RUN step, so building it for another architecture needs no emulation. Adding one there
 # means adding QEMU to multi-arch builds.
 #
-# The final stage is plain Alpine with only the node binary and the two C++ runtime libraries it links
-# against, copied from the Node image for the target platform: no npm, npx, yarn or corepack, which the
+# The final stage is Alpine with its packages upgraded and the unused ones removed (the rootfs stage),
+# plus only the node binary and the two C++ runtime libraries it links against, copied from the Node
+# image for the target platform: no npm, npx, yarn, corepack, apk or system OpenSSL and zlib, which the
 # service never runs but which image scanners report. Both images must be on the same Alpine release
-# (checked in the deps stage), so both tags name it: moving to a new Alpine release changes both lines,
+# (checked in the deps stage), so both tags name it: moving to a new Alpine release changes every FROM,
 # and Dependabot proposes only updates within it.
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+
+# The runtime base for the target platform, changed by the build machine's apk: Alpine's repositories get
+# security fixes weeks before a new base image does. apk takes the architecture from /rootfs/etc/apk, and
+# --no-scripts keeps it from running the target's binaries. Removing apk-tools and ssl_client (HTTPS for
+# busybox wget) also removes OpenSSL, zlib and the CA bundle, which only they use: node has its own.
+FROM --platform=$BUILDPLATFORM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rootfs
+COPY --from=runtime / /rootfs/
+RUN apk --root /rootfs --no-cache --no-scripts upgrade && \
+    apk --root /rootfs --no-cache --no-scripts del apk-tools ssl_client
 
 FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS node
 
@@ -49,7 +59,9 @@ RUN npm ci -w @beszel-river/bridge --omit=dev --ignore-scripts
 RUN ! find node_modules \( -name '*.node' -o -name binding.gyp \) | grep . || \
     { echo "native addon in production dependencies; see the comment above" >&2; exit 1; }
 
-FROM runtime
+# From scratch rather than the runtime base, so the files of removed packages are in no layer.
+FROM scratch
+COPY --from=rootfs /rootfs/ /
 ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/juusolatva/beszel-river" \
@@ -57,7 +69,9 @@ LABEL org.opencontainers.image.source="https://github.com/juusolatva/beszel-rive
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.revision="$REVISION"
-# Defaults for a plain docker run; compose.yml sets the same values so .env cannot change them.
+# PATH as in the alpine image, which a scratch stage does not inherit. The rest are defaults for a plain
+# docker run; compose.yml sets the same values so .env cannot change them.
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV NODE_ENV=production BIND_HOST=0.0.0.0 BIND_PORT=8787 STATIC_DIR=/app/frontend HEALTH_PORT=8788 \
     MIX_FILE=/config/mix.json
 COPY --from=node /usr/local/bin/node /usr/local/bin/
