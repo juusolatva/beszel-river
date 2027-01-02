@@ -32,7 +32,7 @@ async function start(delayMs: number | null, graceMs?: number): Promise<{ base: 
 function fetchBody(base: string): { started: Promise<void>; done: Promise<{ body: string; aborted: boolean }> } {
   agent ??= new Agent({ keepAlive: true });
   let markStarted!: () => void;
-  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const firstChunk = new Promise<void>((resolve) => { markStarted = resolve; });
   const done = new Promise<{ body: string; aborted: boolean }>((resolve, reject) => {
     get(base, { agent }, (response) => {
       let body = "";
@@ -42,7 +42,8 @@ function fetchBody(base: string): { started: Promise<void>; done: Promise<{ body
       response.on("error", () => resolve({ body, aborted: true }));
     }).on("error", reject);
   });
-  return { started, done };
+  // Settles with `done` too, so a failed request fails the test at once instead of timing out.
+  return { started: Promise.race([firstChunk, done.then(() => {})]), done };
 }
 
 describe("addressKey", () => {
