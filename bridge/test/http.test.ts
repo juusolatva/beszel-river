@@ -25,18 +25,26 @@ async function start(delayMs: number | null, graceMs?: number): Promise<{ base: 
   return { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close };
 }
 
-/** Resolves with the body once the response ends, or with what arrived and `aborted` if it is cut off. */
-function fetchBody(base: string): Promise<{ body: string; aborted: boolean }> {
+/**
+ * `started` resolves when the first chunk arrives or the request fails; `done` with the body once the
+ * response ends, or with what arrived and `aborted` if it is cut off.
+ */
+function fetchBody(base: string): { started: Promise<void>; done: Promise<{ body: string; aborted: boolean }> } {
   agent ??= new Agent({ keepAlive: true });
-  return new Promise((resolve, reject) => {
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const done = new Promise<{ body: string; aborted: boolean }>((resolve, reject) => {
     get(base, { agent }, (response) => {
       let body = "";
-      response.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+      response.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; markStarted(); });
       response.on("end", () => resolve({ body, aborted: false }));
       response.on("aborted", () => resolve({ body, aborted: true }));
       response.on("error", () => resolve({ body, aborted: true }));
     }).on("error", reject);
   });
+  // Also when there is no chunk to wait for; an error is then reported through `done` alone.
+  done.then(markStarted, markStarted);
+  return { started, done };
 }
 
 describe("addressKey", () => {
@@ -92,11 +100,11 @@ describe("clientKey", () => {
 describe("closer", () => {
   it("lets a response in progress finish, then closes its keep-alive connection", async () => {
     const { base, close } = await start(100);
-    const response = fetchBody(base);
-    // Wait until the response has started, so the request is in progress when close() runs.
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const { started, done } = fetchBody(base);
+    // A connection whose request has not arrived yet counts as unused, and close() drops it.
+    await started;
     const closed = close();
-    await expect(response).resolves.toEqual({ body: "partial done", aborted: false });
+    await expect(done).resolves.toEqual({ body: "partial done", aborted: false });
     await expect(within(closed, 1000)).resolves.toBeUndefined();
   });
 
@@ -110,15 +118,15 @@ describe("closer", () => {
 
   it("does not wait for idle keep-alive connections", async () => {
     const { base, close } = await start(0);
-    await expect(fetchBody(base)).resolves.toEqual({ body: "partial done", aborted: false });
+    await expect(fetchBody(base).done).resolves.toEqual({ body: "partial done", aborted: false });
     await expect(within(close(), 500)).resolves.toBeUndefined();
   });
 
   it("cuts off a response still unfinished after the grace period", async () => {
     const { base, close } = await start(null, 50);
-    const response = fetchBody(base);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const { started, done } = fetchBody(base);
+    await started;
     await expect(within(close(), 1000)).resolves.toBeUndefined();
-    await expect(response).resolves.toEqual({ body: "partial ", aborted: true });
+    await expect(done).resolves.toEqual({ body: "partial ", aborted: true });
   });
 });
